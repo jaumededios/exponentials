@@ -23,6 +23,24 @@ const colors = {
   grid: "#ffffff",
 };
 
+const MONTH_LETTERS = [
+  "J",
+  "F",
+  "M",
+  "A",
+  "M",
+  "J",
+  "J",
+  "A",
+  "S",
+  "O",
+  "N",
+  "D",
+];
+const DAY_MS = 24 * 60 * 60 * 1000;
+let relayoutHandlerAttached = false;
+let tickRelayoutInFlight = false;
+
 function fmtInt(value) {
   return Number(value).toLocaleString("en-US");
 }
@@ -39,6 +57,25 @@ function dateAfterWeek(iso) {
   const date = new Date(`${iso}T00:00:00Z`);
   date.setUTCDate(date.getUTCDate() + 7);
   return date.toISOString().slice(0, 10);
+}
+
+function isoDate(date) {
+  return date.toISOString().slice(0, 10);
+}
+
+function utcDate(iso) {
+  return new Date(`${String(iso).slice(0, 10)}T00:00:00Z`);
+}
+
+function axisDateIso(value) {
+  if (typeof value === "number") return isoDate(new Date(value));
+  const parsed = new Date(value);
+  if (Number.isFinite(parsed.getTime())) return isoDate(parsed);
+  return String(value).slice(0, 10);
+}
+
+function fullRange(weeks) {
+  return [weeks[0], dateAfterWeek(weeks[weeks.length - 1])];
 }
 
 function stepX(weeks) {
@@ -69,23 +106,100 @@ function yearShapes(weeks) {
   return shapes;
 }
 
-function quarterTicks(weeks) {
+function monthTicks(start, end) {
   const ticks = [];
   const text = [];
-  const seen = new Set();
-  const monthLetters = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
-  for (const week of weeks) {
-    const date = new Date(`${week}T00:00:00Z`);
-    const month = date.getUTCMonth();
-    const day = date.getUTCDate();
-    if (![0, 2, 5, 8, 11].includes(month) || day > 7) continue;
-    const key = `${date.getUTCFullYear()}-${month}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    ticks.push(week);
-    text.push(monthLetters[month]);
+  const cursor = new Date(
+    Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), 1),
+  );
+  if (cursor < start) cursor.setUTCMonth(cursor.getUTCMonth() + 1);
+
+  while (cursor <= end) {
+    ticks.push(isoDate(cursor));
+    text.push(MONTH_LETTERS[cursor.getUTCMonth()]);
+    cursor.setUTCMonth(cursor.getUTCMonth() + 1);
   }
   return { ticks, text };
+}
+
+function yearTicks(start, end) {
+  const ticks = [];
+  const text = [];
+  for (
+    let year = start.getUTCFullYear();
+    year <= end.getUTCFullYear();
+    year += 1
+  ) {
+    const yearStart = Date.UTC(year, 0, 1);
+    const yearEnd = Date.UTC(year + 1, 0, 1);
+    const visibleStart = Math.max(yearStart, start.getTime());
+    const visibleEnd = Math.min(yearEnd, end.getTime());
+    if (visibleStart >= visibleEnd) continue;
+    ticks.push(isoDate(new Date((visibleStart + visibleEnd) / 2)));
+    text.push(String(year));
+  }
+  return { ticks, text };
+}
+
+function plotWidth() {
+  const rect = chart.getBoundingClientRect();
+  return Math.max(220, rect.width - 105);
+}
+
+function adaptiveTicks(range) {
+  const start = utcDate(range[0]);
+  const end = utcDate(range[1]);
+  const months = monthTicks(start, end);
+  const visibleDays = Math.max(1, (end - start) / DAY_MS);
+  const minMonthLabelWidth = visibleDays > 900 ? 30 : 24;
+  const canFitMonthInitials =
+    months.ticks.length * minMonthLabelWidth <= plotWidth();
+  return canFitMonthInitials ? months : yearTicks(start, end);
+}
+
+function currentRange(weeks) {
+  const axisRange = chart._fullLayout?.xaxis?.range;
+  if (Array.isArray(axisRange) && axisRange.length === 2) {
+    return [axisDateIso(axisRange[0]), axisDateIso(axisRange[1])];
+  }
+  return fullRange(weeks);
+}
+
+function axisTickLayout(weeks, range = currentRange(weeks)) {
+  const { ticks, text } = adaptiveTicks(range);
+  return {
+    "xaxis.tickmode": "array",
+    "xaxis.tickvals": ticks,
+    "xaxis.ticktext": text,
+  };
+}
+
+function refreshAxisTicks() {
+  if (!state.data || tickRelayoutInFlight) return;
+  tickRelayoutInFlight = true;
+  Plotly.relayout(chart, axisTickLayout(state.data.weeks)).finally(() => {
+    tickRelayoutInFlight = false;
+  });
+}
+
+function attachRelayoutHandler() {
+  if (relayoutHandlerAttached) return;
+  relayoutHandlerAttached = true;
+  chart.on("plotly_relayout", (event) => {
+    if (tickRelayoutInFlight || !event) return;
+    const xRangeChanged =
+      event["xaxis.range"] ||
+      event["xaxis.range[0]"] ||
+      event["xaxis.range[1]"] ||
+      event["xaxis.autorange"];
+    if (xRangeChanged) {
+      window.requestAnimationFrame(refreshAxisTicks);
+    }
+  });
+  window.addEventListener("resize", () => {
+    Plotly.Plots.resize(chart);
+    window.requestAnimationFrame(refreshAxisTicks);
+  });
 }
 
 function updateSummary(payload, series) {
@@ -106,7 +220,8 @@ function render() {
   const weeks = payload.weeks;
   updateSummary(payload, series);
   const stepWeeks = stepX(weeks);
-  const { ticks, text } = quarterTicks(weeks);
+  const initialRange = fullRange(weeks);
+  const { ticks, text } = adaptiveTicks(initialRange);
 
   const traces = [
     {
@@ -161,7 +276,7 @@ function render() {
       zeroline: false,
       showline: false,
       fixedrange: false,
-      range: [weeks[0], dateAfterWeek(weeks[weeks.length - 1])],
+      range: initialRange,
       tickfont: { size: 20 },
       rangeselector: {
         x: 0,
@@ -206,14 +321,13 @@ function render() {
     responsive: true,
     displaylogo: false,
     scrollZoom: true,
-    modeBarButtonsToRemove: [
-      "select2d",
-      "lasso2d",
-      "toggleSpikelines",
-    ],
+    modeBarButtonsToRemove: ["select2d", "lasso2d", "toggleSpikelines"],
   };
 
-  Plotly.react(chart, traces, layout, config);
+  Plotly.react(chart, traces, layout, config).then(() => {
+    attachRelayoutHandler();
+    refreshAxisTicks();
+  });
 }
 
 async function init() {
@@ -227,7 +341,8 @@ async function init() {
   for (const series of seriesOptions) {
     const option = document.createElement("option");
     option.value = series.id;
-    option.textContent = series.id === "all" ? "All math" : `${series.label} (${series.id})`;
+    option.textContent =
+      series.id === "all" ? "All math" : `${series.label} (${series.id})`;
     select.append(option);
   }
   select.value = state.selected;
@@ -235,7 +350,6 @@ async function init() {
     state.selected = select.value;
     render();
   });
-  window.addEventListener("resize", () => Plotly.Plots.resize(chart));
   render();
 }
 
