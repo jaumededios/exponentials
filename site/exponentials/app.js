@@ -45,6 +45,50 @@ function fmtInt(value) {
   return Number(value).toLocaleString("en-US");
 }
 
+function siteRootUrl() {
+  const appScript = Array.from(document.scripts).find((script) =>
+    script.src && new URL(script.src).pathname.endsWith("/app.js"),
+  );
+  if (!appScript) throw new Error("Could not determine the site root URL");
+  return new URL("./", appScript.src);
+}
+
+function selectedFromPath(seriesById) {
+  const rootPath = siteRootUrl().pathname;
+  if (!window.location.pathname.startsWith(rootPath)) return "all";
+  const relativePath = window.location.pathname
+    .slice(rootPath.length)
+    .replace(/\/+$/, "");
+  if (!relativePath || relativePath.includes("/")) return "all";
+  let seriesId;
+  try {
+    seriesId = decodeURIComponent(relativePath);
+  } catch {
+    return "all";
+  }
+  return Object.hasOwn(seriesById, seriesId) ? seriesId : "all";
+}
+
+function urlForSeries(seriesId) {
+  const url = new URL(window.location.href);
+  const rootUrl = siteRootUrl();
+  url.pathname =
+    seriesId === "all"
+      ? rootUrl.pathname
+      : `${rootUrl.pathname}${encodeURIComponent(seriesId)}`;
+  return url;
+}
+
+function selectSeries(seriesId, updateHistory = false) {
+  if (!Object.hasOwn(state.data.series, seriesId)) return;
+  state.selected = seriesId;
+  select.value = seriesId;
+  if (updateHistory) {
+    window.history.pushState({ seriesId }, "", urlForSeries(seriesId));
+  }
+  render();
+}
+
 function doublingText(years) {
   if (!Number.isFinite(years) || years <= 0) return "n/a";
   const months = years * 12;
@@ -333,6 +377,7 @@ function render() {
 async function init() {
   const response = await fetch("./data/series.json", { cache: "no-store" });
   state.data = await response.json();
+  state.selected = selectedFromPath(state.data.series);
   const seriesOptions = Object.values(state.data.series).sort((a, b) => {
     if (a.id === "all") return -1;
     if (b.id === "all") return 1;
@@ -347,8 +392,10 @@ async function init() {
   }
   select.value = state.selected;
   select.addEventListener("change", () => {
-    state.selected = select.value;
-    render();
+    selectSeries(select.value, true);
+  });
+  window.addEventListener("popstate", () => {
+    selectSeries(selectedFromPath(state.data.series));
   });
   render();
 }

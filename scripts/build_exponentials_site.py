@@ -11,6 +11,7 @@ import json
 import math
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -25,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ATOM_NS = "{http://www.w3.org/2005/Atom}"
 OPENSEARCH_NS = "{http://a9.com/-/spec/opensearch/1.1/}"
 API_BASE_URL = "https://export.arxiv.org/api/query"
+RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
+MAX_API_RETRY_DELAY_SECONDS = 300.0
 DAYS_PER_YEAR = 365.2425
 YEAR_ZERO = dt.date(2023, 1, 1)
 
@@ -85,6 +88,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--today", type=parse_iso_date, default=dt.datetime.now(dt.UTC).date())
     parser.add_argument("--refresh-lookback-weeks", type=int, default=3)
     parser.add_argument("--api-sleep-seconds", type=float, default=3.1)
+    parser.add_argument("--api-max-retries", type=int, default=5)
+    parser.add_argument("--api-retry-backoff-seconds", type=float, default=15.0)
     parser.add_argument("--random-starts", type=int, default=500)
     parser.add_argument("--max-nfev", type=int, default=500)
     parser.add_argument("--seed", type=int, default=20260628)
@@ -197,7 +202,64 @@ def load_existing(path: Path) -> tuple[list[dt.date], dict[str, list[int]]] | No
     return weeks, counts
 
 
-def fetch_query(query: str, api_sleep_seconds: float, batch_size: int = 2000) -> list[ET.Element]:
+def retry_after_seconds(error: Exception) -> float | None:
+    if not isinstance(error, urllib.error.HTTPError) or error.headers is None:
+        return None
+    value = error.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = email.utils.parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=dt.UTC)
+        return max(0.0, (retry_at - dt.datetime.now(dt.UTC)).total_seconds())
+
+
+def is_retryable_api_error(error: Exception) -> bool:
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in RETRYABLE_HTTP_STATUS_CODES
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ET.ParseError))
+
+
+def fetch_atom_root(
+    request: urllib.request.Request,
+    max_retries: int,
+    retry_backoff_seconds: float,
+) -> ET.Element:
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=90) as response:
+                return ET.fromstring(response.read())
+        except (urllib.error.URLError, TimeoutError, ET.ParseError) as error:
+            if not is_retryable_api_error(error) or attempt >= max_retries:
+                raise
+            exponential_delay = retry_backoff_seconds * (2**attempt)
+            server_delay = retry_after_seconds(error) or 0.0
+            delay = min(
+                MAX_API_RETRY_DELAY_SECONDS,
+                max(exponential_delay, server_delay),
+            )
+            print(
+                f"arXiv API request failed ({error}); "
+                f"retrying in {delay:g}s ({attempt + 1}/{max_retries})",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+    raise RuntimeError("unreachable arXiv API retry state")
+
+
+def fetch_query(
+    query: str,
+    api_sleep_seconds: float,
+    batch_size: int = 2000,
+    max_retries: int = 5,
+    retry_backoff_seconds: float = 15.0,
+) -> list[ET.Element]:
     entries: list[ET.Element] = []
     total: int | None = None
     start = 0
@@ -214,8 +276,7 @@ def fetch_query(query: str, api_sleep_seconds: float, batch_size: int = 2000) ->
             url,
             headers={"User-Agent": "arxiv-exponentials-site-refresh/1.0"},
         )
-        with urllib.request.urlopen(request, timeout=90) as response:
-            root = ET.fromstring(response.read())
+        root = fetch_atom_root(request, max_retries, retry_backoff_seconds)
         if total is None:
             total = int(root.findtext(OPENSEARCH_NS + "totalResults") or "0")
         page_entries = root.findall(ATOM_NS + "entry")
@@ -269,6 +330,8 @@ def refresh_from_api(
     first_week: dt.date,
     last_week: dt.date,
     api_sleep_seconds: float,
+    api_max_retries: int,
+    api_retry_backoff_seconds: float,
 ) -> dict[str, Any]:
     if first_week > last_week:
         return {"refreshed_weeks": [], "api_unique_entries_fetched": 0}
@@ -291,7 +354,12 @@ def refresh_from_api(
     ]
     entries_by_id: dict[str, ET.Element] = {}
     for query in queries:
-        for entry in fetch_query(query, api_sleep_seconds):
+        for entry in fetch_query(
+            query,
+            api_sleep_seconds,
+            max_retries=api_max_retries,
+            retry_backoff_seconds=api_retry_backoff_seconds,
+        ):
             entries_by_id[entry_id(entry)] = entry
         time.sleep(api_sleep_seconds)
 
@@ -656,10 +724,34 @@ def write_site_data(
     print(f"wrote {path}")
 
 
+def write_category_routes(site_dir: Path, series_ids: list[str]) -> None:
+    """Create real Pages directories for category deep links."""
+    index_path = site_dir / "index.html"
+    index_html = index_path.read_text(encoding="utf-8")
+    route_html = index_html.replace("<head>", '<head>\n    <base href="../">', 1)
+    if route_html == index_html:
+        raise ValueError(f"could not add route base URL to {index_path}")
+    routes_written = 0
+    for series_id in sorted(series_ids):
+        if series_id == "all":
+            continue
+        if "/" in series_id or series_id in {".", ".."}:
+            raise ValueError(f"invalid category route {series_id!r}")
+        route_path = site_dir / series_id / "index.html"
+        route_path.parent.mkdir(parents=True, exist_ok=True)
+        route_path.write_text(route_html, encoding="utf-8")
+        routes_written += 1
+    print(f"wrote {routes_written} category routes")
+
+
 def main() -> None:
     args = parse_args()
     if args.refresh_lookback_weeks < 1:
         raise SystemExit("--refresh-lookback-weeks must be at least 1")
+    if args.api_max_retries < 0:
+        raise SystemExit("--api-max-retries must not be negative")
+    if args.api_retry_backoff_seconds < 0:
+        raise SystemExit("--api-retry-backoff-seconds must not be negative")
     newest_complete_week = latest_complete_week(args.today)
     existing = load_existing(args.output)
     if args.source.exists():
@@ -696,11 +788,21 @@ def main() -> None:
             first_refresh_week,
             newest_complete_week,
             args.api_sleep_seconds,
+            args.api_max_retries,
+            args.api_retry_backoff_seconds,
         )
     else:
         api_stats = {"refreshed_weeks": [], "api_unique_entries_fetched": 0}
     api_stats["source_mode"] = source_mode
     write_site_data(args.output, weeks, counts, args, api_stats)
+    site_dir = args.output.parent.parent
+    if (site_dir / "index.html").exists():
+        write_category_routes(
+            site_dir,
+            [series_id for series_id, values in counts.items() if sum(values) > 0],
+        )
+    else:
+        print(f"skipped category routes: missing {site_dir / 'index.html'}")
 
 
 if __name__ == "__main__":

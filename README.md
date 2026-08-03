@@ -51,6 +51,11 @@ deploys it to GitHub Pages. The site/action path serves JSON and renders in the
 browser with Plotly; it does not generate matplotlib PNGs. In the repository
 settings, set Pages to deploy from GitHub Actions.
 
+Transient arXiv API failures (including rate limits and 5xx responses) are
+retried with exponential backoff. The build also generates a static directory
+for each category, so category selections have shareable Pages URLs such as
+`https://jaume.dedios.cat/exponentials/math.CA`.
+
 ## Static site
 
 The toggleable site lives in `site/exponentials/` and can be served from a
