@@ -9,6 +9,7 @@ import email.utils
 import hashlib
 import json
 import math
+import re
 import sys
 import time
 import urllib.error
@@ -16,7 +17,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -28,6 +29,7 @@ OPENSEARCH_NS = "{http://a9.com/-/spec/opensearch/1.1/}"
 API_BASE_URL = "https://export.arxiv.org/api/query"
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_API_RETRY_DELAY_SECONDS = 300.0
+MIN_API_BATCH_SIZE = 100
 DAYS_PER_YEAR = 365.2425
 YEAR_ZERO = dt.date(2023, 1, 1)
 
@@ -67,6 +69,10 @@ CATEGORY_LABELS = {
     "math.ST": "Statistics Theory",
     "math-ph": "Mathematical Physics",
 }
+
+
+class IncompleteApiResponse(ValueError):
+    """An API response cannot safely replace the published counts."""
 
 
 def parse_iso_date(value: str) -> dt.date:
@@ -223,19 +229,23 @@ def retry_after_seconds(error: Exception) -> float | None:
 def is_retryable_api_error(error: Exception) -> bool:
     if isinstance(error, urllib.error.HTTPError):
         return error.code in RETRYABLE_HTTP_STATUS_CODES
-    return isinstance(error, (urllib.error.URLError, TimeoutError, ET.ParseError))
+    return isinstance(error, (urllib.error.URLError, TimeoutError, ET.ParseError, IncompleteApiResponse))
 
 
 def fetch_atom_root(
     request: urllib.request.Request,
     max_retries: int,
     retry_backoff_seconds: float,
+    validate: Callable[[ET.Element], None] | None = None,
 ) -> ET.Element:
     for attempt in range(max_retries + 1):
         try:
             with urllib.request.urlopen(request, timeout=90) as response:
-                return ET.fromstring(response.read())
-        except (urllib.error.URLError, TimeoutError, ET.ParseError) as error:
+                root = ET.fromstring(response.read())
+            if validate is not None:
+                validate(root)
+            return root
+        except (urllib.error.URLError, TimeoutError, ET.ParseError, IncompleteApiResponse) as error:
             if not is_retryable_api_error(error) or attempt >= max_retries:
                 raise
             exponential_delay = retry_backoff_seconds * (2**attempt)
@@ -256,13 +266,50 @@ def fetch_atom_root(
 def fetch_query(
     query: str,
     api_sleep_seconds: float,
-    batch_size: int = 2000,
+    batch_size: int = 500,
     max_retries: int = 5,
     retry_backoff_seconds: float = 15.0,
 ) -> list[ET.Element]:
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
     entries: list[ET.Element] = []
+    seen_ids: set[str] = set()
     total: int | None = None
     start = 0
+
+    def validate_page(root: ET.Element) -> None:
+        if root.tag != ATOM_NS + "feed":
+            raise IncompleteApiResponse("arXiv returned a non-Atom response")
+        raw_total = root.findtext(OPENSEARCH_NS + "totalResults")
+        try:
+            page_total = int(raw_total) if raw_total is not None else -1
+        except ValueError as exc:
+            raise IncompleteApiResponse("invalid arXiv totalResults") from exc
+        if page_total < 0:
+            raise IncompleteApiResponse("missing or negative arXiv totalResults")
+        if total is not None and page_total != total:
+            raise IncompleteApiResponse("arXiv result count changed during pagination")
+        page_start = root.findtext(OPENSEARCH_NS + "startIndex")
+        if page_start != str(start):
+            raise IncompleteApiResponse("arXiv returned the wrong page")
+        page_entries = root.findall(ATOM_NS + "entry")
+        if len(page_entries) > batch_size or start + len(page_entries) > page_total:
+            raise IncompleteApiResponse("arXiv page exceeds its result count")
+        if not page_entries and start < page_total:
+            raise IncompleteApiResponse("arXiv returned an empty page before the end")
+        page_ids: set[str] = set()
+        for entry in page_entries:
+            identifier = entry_id(entry)
+            if not identifier or identifier in seen_ids or identifier in page_ids:
+                raise IncompleteApiResponse("arXiv returned missing or duplicate paper IDs")
+            try:
+                week = entry_week(entry)
+            except ValueError as exc:
+                raise IncompleteApiResponse("arXiv returned an invalid publication date") from exc
+            if week is None or not entry_categories(entry):
+                raise IncompleteApiResponse("arXiv returned an error or incomplete math entry")
+            page_ids.add(identifier)
+
     while total is None or start < total:
         params = {
             "search_query": query,
@@ -276,13 +323,23 @@ def fetch_query(
             url,
             headers={"User-Agent": "arxiv-exponentials-site-refresh/1.0"},
         )
-        root = fetch_atom_root(request, max_retries, retry_backoff_seconds)
+        print(f"arXiv: {query}, offset {start}, page size {batch_size}", flush=True)
+        try:
+            root = fetch_atom_root(request, max_retries, retry_backoff_seconds, validate_page)
+        except (urllib.error.URLError, TimeoutError, ET.ParseError, IncompleteApiResponse) as error:
+            # Large responses can repeatedly fail upstream. Retain completed pages
+            # and retry only this offset with a smaller request, never silently skip it.
+            if not is_retryable_api_error(error) or batch_size <= MIN_API_BATCH_SIZE:
+                raise
+            batch_size = max(MIN_API_BATCH_SIZE, batch_size // 2)
+            print(f"reducing arXiv page size to {batch_size}", file=sys.stderr)
+            time.sleep(api_sleep_seconds)
+            continue
         if total is None:
-            total = int(root.findtext(OPENSEARCH_NS + "totalResults") or "0")
+            total = int(root.findtext(OPENSEARCH_NS + "totalResults"))
         page_entries = root.findall(ATOM_NS + "entry")
         entries.extend(page_entries)
-        if not page_entries:
-            break
+        seen_ids.update(entry_id(entry) for entry in page_entries)
         start += len(page_entries)
         if start < total:
             time.sleep(api_sleep_seconds)
@@ -290,7 +347,10 @@ def fetch_query(
 
 
 def entry_id(entry: ET.Element) -> str:
-    return (entry.findtext(ATOM_NS + "id") or "").rsplit("/", 1)[-1].strip()
+    identifier = (entry.findtext(ATOM_NS + "id") or "").strip()
+    # Preserve legacy IDs such as math/0501234 and deduplicate paper versions.
+    identifier = identifier.split("/abs/", 1)[-1]
+    return re.sub(r"v\d+$", "", identifier)
 
 
 def entry_categories(entry: ET.Element) -> list[str]:
@@ -306,11 +366,19 @@ def entry_categories(entry: ET.Element) -> list[str]:
     )
 
 
-def entry_week(entry: ET.Element) -> dt.date | None:
+def entry_published(entry: ET.Element) -> dt.datetime | None:
     published = entry.findtext(ATOM_NS + "published")
     if not published:
         return None
-    return monday_start(dt.date.fromisoformat(published[:10]))
+    timestamp = dt.datetime.fromisoformat(published)
+    if timestamp.tzinfo is None:
+        raise ValueError("arXiv publication timestamp has no timezone")
+    return timestamp.astimezone(dt.UTC)
+
+
+def entry_week(entry: ET.Element) -> dt.date | None:
+    published = entry_published(entry)
+    return monday_start(published.date()) if published is not None else None
 
 
 def extend_weeks(weeks: list[dt.date], counts: dict[str, list[int]], last_week: dt.date) -> None:
@@ -337,47 +405,66 @@ def refresh_from_api(
         return {"refreshed_weeks": [], "api_unique_entries_fetched": 0}
     week_index = {week: index for index, week in enumerate(weeks)}
     refresh_weeks = week_range(first_week, last_week)
-    for values in counts.values():
+    if any(week not in week_index for week in refresh_weeks):
+        raise ValueError("refresh range is outside the output weeks")
+    # Stage the entire refresh. A failure must not zero or partially replace a seed.
+    refreshed_counts: dict[str, list[int]] = {"all": empty_counts(weeks)}
+    queries: list[str] = []
+    unique_entries = 0
+    for week in refresh_weeks:
+        start_stamp = week.strftime("%Y%m%d") + "0000"
+        next_week = week + dt.timedelta(days=7)
+        # arXiv interprets 2359 as 23:59:00, not the whole final minute.
+        # Query through the next midnight and apply a half-open interval locally.
+        range_end = dt.datetime.combine(next_week, dt.time(), tzinfo=dt.UTC)
+        end_stamp = next_week.strftime("%Y%m%d") + "0000"
+        date_filter = f"submittedDate:[{start_stamp} TO {end_stamp}]"
+        entries_by_id: dict[str, ET.Element] = {}
+        # Keep requests bounded even when recovering months of missed refreshes.
+        for category_query in ("cat:math*", "cat:math-ph"):
+            query = f"{category_query} AND {date_filter}"
+            queries.append(query)
+            for entry in fetch_query(
+                query,
+                api_sleep_seconds,
+                max_retries=api_max_retries,
+                retry_backoff_seconds=api_retry_backoff_seconds,
+            ):
+                published = entry_published(entry)
+                if published == range_end:
+                    continue  # Inclusive API upper bound belongs to the next week.
+                if published is None or monday_start(published.date()) != week:
+                    raise IncompleteApiResponse("arXiv returned a paper outside the requested week")
+                identifier = entry_id(entry)
+                if identifier in entries_by_id:
+                    # Cross-list queries can see different versions of one paper.
+                    previous = entries_by_id[identifier]
+                    for category in entry_categories(entry):
+                        if category not in entry_categories(previous):
+                            ET.SubElement(previous, ATOM_NS + "category", {"term": category})
+                else:
+                    entries_by_id[identifier] = entry
+            time.sleep(api_sleep_seconds)
+
+        for entry in entries_by_id.values():
+            if entry_week(entry) != week:
+                raise IncompleteApiResponse("arXiv returned a paper outside the requested week")
+            index = week_index[week]
+            refreshed_counts["all"][index] += 1
+            for category in entry_categories(entry):
+                refreshed_counts.setdefault(category, empty_counts(weeks))[index] += 1
+        unique_entries += len(entries_by_id)
+        print(f"fetched week {week}: {len(entries_by_id):,} unique papers", flush=True)
+
+    for category in counts.keys() | refreshed_counts.keys():
+        values = counts.setdefault(category, empty_counts(weeks))
+        replacement = refreshed_counts.get(category, empty_counts(weeks))
         for week in refresh_weeks:
-            index = week_index.get(week)
-            if index is not None:
-                values[index] = 0
-
-    range_start = first_week
-    range_end = last_week + dt.timedelta(days=6)
-    start_stamp = range_start.strftime("%Y%m%d") + "0000"
-    end_stamp = range_end.strftime("%Y%m%d") + "2359"
-    date_filter = f"submittedDate:[{start_stamp} TO {end_stamp}]"
-    queries = [
-        f"cat:math* AND {date_filter}",
-        f"cat:math-ph AND {date_filter}",
-    ]
-    entries_by_id: dict[str, ET.Element] = {}
-    for query in queries:
-        for entry in fetch_query(
-            query,
-            api_sleep_seconds,
-            max_retries=api_max_retries,
-            retry_backoff_seconds=api_retry_backoff_seconds,
-        ):
-            entries_by_id[entry_id(entry)] = entry
-        time.sleep(api_sleep_seconds)
-
-    for entry in entries_by_id.values():
-        categories = entry_categories(entry)
-        if not categories:
-            continue
-        week = entry_week(entry)
-        if week is None or week < first_week or week > last_week:
-            continue
-        index = week_index[week]
-        counts.setdefault("all", empty_counts(weeks))[index] += 1
-        for category in categories:
-            counts.setdefault(category, empty_counts(weeks))[index] += 1
-
+            index = week_index[week]
+            values[index] = replacement[index]
     return {
         "refreshed_weeks": [week.isoformat() for week in refresh_weeks],
-        "api_unique_entries_fetched": len(entries_by_id),
+        "api_unique_entries_fetched": unique_entries,
         "api_queries": queries,
     }
 
@@ -720,7 +807,9 @@ def write_site_data(
         }
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(output, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(json.dumps(output, separators=(",", ":"), sort_keys=True) + "\n", encoding="utf-8")
+    temporary_path.replace(path)
     print(f"wrote {path}")
 
 
@@ -761,7 +850,8 @@ def main() -> None:
     elif existing is not None:
         weeks, counts = existing
         seed_latest_week = weeks[-1]
-        extend_weeks(weeks, counts, newest_complete_week)
+        if not args.skip_api_refresh:
+            extend_weeks(weeks, counts, newest_complete_week)
         source_mode = "existing_site_json"
     else:
         raise SystemExit(

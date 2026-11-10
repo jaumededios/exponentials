@@ -51,8 +51,28 @@ deploys it to GitHub Pages. The site/action path serves JSON and renders in the
 browser with Plotly; it does not generate matplotlib PNGs. In the repository
 settings, set Pages to deploy from GitHub Actions.
 
+Refreshes use separate Monday–Sunday queries and 500-paper pages, rather than
+one increasingly large query when several weekly runs have been missed.
+Queries include the following Monday's midnight, then exclude that exact
+boundary locally, so Sunday's final 59 seconds are not lost.
 Transient arXiv API failures (including rate limits and 5xx responses) are
-retried with exponential backoff. The build also generates a static directory
+retried with exponential backoff. If a page still fails, the builder reduces its
+size (down to 100 papers) and retries the same offset without dropping papers.
+Incomplete or inconsistent responses fail the build rather than publishing
+partial counts. Counts are replaced only after all requested weeks succeed,
+and the final JSON is written atomically. A failed build leaves the previously
+deployed site intact. When using the existing JSON seed, `--skip-api-refresh`
+only refits existing data; it does not add empty weeks or advance their
+freshness date.
+
+Run the regression tests with:
+
+```bash
+python -m unittest discover -s tests -v
+node tests/test_app_routes.js
+```
+
+The build also generates a static directory
 for each category, so category selections have shareable Pages URLs such as
 `https://jaume.dedios.cat/exponentials/math.CA`.
 
