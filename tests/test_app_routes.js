@@ -21,7 +21,7 @@ const context = {
     },
     scripts: [
       { src: "https://cdn.plot.ly/plotly-2.35.2.min.js" },
-      { src: "https://jaume.dedios.cat/exponentials/app.js" },
+      { src: "https://jaume.dedios.cat/exponentials/app.js?v=2010-history" },
     ],
   },
   fetch() {
