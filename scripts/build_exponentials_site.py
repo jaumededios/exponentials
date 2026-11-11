@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import email.utils
 import hashlib
@@ -42,6 +43,8 @@ API_CATEGORY_QUERIES = (
 )
 DAYS_PER_YEAR = 365.2425
 YEAR_ZERO = dt.date(2023, 1, 1)
+DEFAULT_HISTORY_START = dt.date(2010, 1, 4)  # First complete Monday–Sunday week.
+DEFAULT_FIT_START = dt.date(2021, 5, 3)
 
 CATEGORY_LABELS = {
     "all": "All math",
@@ -95,12 +98,14 @@ def parse_iso_date(value: str) -> dt.date:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build static data for the exponentials site.")
     parser.add_argument("--source", type=Path, default=ROOT / "data/arxiv-metadata.json")
+    parser.add_argument("--counts-csv", type=Path, help="Validated weekly-count CSV used to seed history explicitly")
     parser.add_argument(
         "--output",
         type=Path,
         default=ROOT / "site/exponentials/data/series.json",
     )
-    parser.add_argument("--start-date", type=parse_iso_date, default=dt.date(2021, 5, 3))
+    parser.add_argument("--start-date", type=parse_iso_date, default=DEFAULT_HISTORY_START)
+    parser.add_argument("--fit-start-date", type=parse_iso_date, default=DEFAULT_FIT_START)
     parser.add_argument("--today", type=parse_iso_date, default=dt.datetime.now(dt.UTC).date())
     parser.add_argument("--refresh-lookback-weeks", type=int, default=3)
     parser.add_argument("--api-sleep-seconds", type=float, default=3.1)
@@ -215,6 +220,52 @@ def load_existing(path: Path) -> tuple[list[dt.date], dict[str, list[int]]] | No
         series_id: [int(value) for value in series["counts"]]
         for series_id, series in payload["series"].items()
     }
+    return weeks, counts
+
+
+def load_counts_csv(
+    path: Path, start_date: dt.date, last_week: dt.date,
+) -> tuple[list[dt.date], dict[str, list[int]]]:
+    """Import complete observed weeks, never turn missing/provisional data into zeros."""
+    series_ids = sorted(key for key in CATEGORY_LABELS if key == "all" or key.startswith("math."))
+    columns = {"week_start_utc", "days_in_scope", "full_calendar_week", "provisional", *series_ids}
+    weeks: list[dt.date] = []
+    counts = {key: [] for key in series_ids}
+    previous = None
+    with path.open(newline="", encoding="utf-8") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames is None or set(reader.fieldnames) != columns or len(reader.fieldnames) != len(columns):
+            raise ValueError("weekly CSV must have exactly the canonical count and coverage columns")
+        for row in reader:
+            week = dt.date.fromisoformat(row["week_start_utc"])
+            if week.weekday() != 0 or (previous is not None and week != previous + dt.timedelta(days=7)):
+                raise ValueError("weekly CSV dates must be unique, contiguous Mondays")
+            previous = week
+            if None in row or any(value is None for value in row.values()):
+                raise ValueError("weekly CSV has a malformed row")
+            if row["full_calendar_week"] not in {"true", "false"} or row["provisional"] not in {"true", "false"}:
+                raise ValueError("weekly CSV has invalid coverage flags")
+            if row["days_in_scope"] not in {str(day) for day in range(1, 8)}:
+                raise ValueError("weekly CSV has invalid days_in_scope")
+            if (row["days_in_scope"] == "7") != (row["full_calendar_week"] == "true"):
+                raise ValueError("weekly CSV has inconsistent coverage flags")
+            values = {}
+            for key in series_ids:
+                if re.fullmatch(r"[0-9]+", row[key]) is None:
+                    raise ValueError(f"weekly CSV has invalid {key} count")
+                values[key] = int(row[key])
+            category_values = [value for key, value in values.items() if key != "all"]
+            if max(category_values) > values["all"] or values["all"] > sum(category_values):
+                raise ValueError("weekly CSV violates category/union count bounds")
+            if week < start_date or week > last_week:
+                continue
+            if row["full_calendar_week"] != "true" or row["provisional"] != "false":
+                raise ValueError("requested weekly CSV range includes partial or provisional data")
+            weeks.append(week)
+            for key in series_ids:
+                counts[key].append(values[key])
+    if not weeks or weeks[0] != start_date:
+        raise ValueError("weekly CSV does not cover the requested history start")
     return weeks, counts
 
 
@@ -777,9 +828,14 @@ def write_site_data(
     args: argparse.Namespace,
     api_stats: dict[str, Any],
 ) -> None:
+    fit_offset = next((index for index, week in enumerate(weeks) if week >= args.fit_start_date), len(weeks))
+    if len(weeks) - fit_offset < 2:
+        raise ValueError("at least two complete weeks are required in the fitting window")
     output: dict[str, Any] = {
         "generated_at_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-        "start_date": args.start_date.isoformat(),
+        "start_date": weeks[0].isoformat(),
+        "fit_start_date": weeks[fit_offset].isoformat(),
+        "default_view_start_date": weeks[fit_offset].isoformat(),
         "latest_complete_week": weeks[-1].isoformat(),
         "week_start_convention": "Monday",
         "model": "Sequential robust weighted fit: slow exponential first, then an exponential fit to the residual.",
@@ -797,14 +853,17 @@ def write_site_data(
         print(f"fit {series_id}: {sum(values):,} papers")
         fit = fit_counts(
             series_id,
-            weeks,
-            values,
+            weeks[fit_offset:],
+            values[fit_offset:],
             args.seed,
             args.random_starts,
             args.max_nfev,
             args.max_slow_rate_per_year,
             args.max_fast_rate_per_year,
         )
+        # Earlier observations are available for exploration, not fitted or extrapolated.
+        for key in ("slow", "fast", "total_fit"):
+            fit[key] = [None] * fit_offset + fit[key]
         output["series"][series_id] = {
             "id": series_id,
             "label": label_for(series_id),
@@ -841,6 +900,8 @@ def write_category_routes(site_dir: Path, series_ids: list[str]) -> None:
 
 def main() -> None:
     args = parse_args()
+    if args.start_date.weekday() != 0 or args.fit_start_date.weekday() != 0:
+        raise SystemExit("--start-date and --fit-start-date must be Mondays")
     if args.refresh_lookback_weeks < 1:
         raise SystemExit("--refresh-lookback-weeks must be at least 1")
     if args.api_max_retries < 0:
@@ -849,7 +910,13 @@ def main() -> None:
         raise SystemExit("--api-retry-backoff-seconds must not be negative")
     newest_complete_week = latest_complete_week(args.today)
     existing = load_existing(args.output)
-    if args.source.exists():
+    if args.counts_csv is not None:
+        weeks, counts = load_counts_csv(args.counts_csv, args.start_date, newest_complete_week)
+        seed_latest_week = weeks[-1]
+        if not args.skip_api_refresh:
+            extend_weeks(weeks, counts, newest_complete_week)
+        source_mode = "weekly_counts_csv"
+    elif args.source.exists():
         weeks, counts = load_from_source(args.source, args.start_date, newest_complete_week)
         seed_latest_week = newest_complete_week
         source_mode = "metadata_snapshot"
@@ -866,12 +933,12 @@ def main() -> None:
         )
 
     lookback_start = max(
-        args.start_date,
+        weeks[0],
         newest_complete_week - dt.timedelta(days=7 * (args.refresh_lookback_weeks - 1)),
     )
-    if source_mode == "existing_site_json":
+    if source_mode in {"existing_site_json", "weekly_counts_csv"}:
         seed_lookback_start = max(
-            args.start_date,
+            weeks[0],
             seed_latest_week - dt.timedelta(days=7 * (args.refresh_lookback_weeks - 1)),
         )
         first_refresh_week = min(lookback_start, seed_lookback_start)

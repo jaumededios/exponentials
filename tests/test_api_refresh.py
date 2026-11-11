@@ -187,7 +187,7 @@ class RefreshTests(unittest.TestCase):
             with mock.patch('sys.argv', ['build']):
                 args = builder.parse_args()
             with (
-                mock.patch.object(builder, 'fit_counts', return_value={}),
+                mock.patch.object(builder, 'fit_counts', return_value={'slow': [], 'fast': [], 'total_fit': []}),
                 mock.patch.object(Path, 'write_text', side_effect=OSError('disk full')),
                 self.assertRaises(OSError),
             ):

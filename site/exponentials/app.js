@@ -122,6 +122,34 @@ function fullRange(weeks) {
   return [weeks[0], dateAfterWeek(weeks[weeks.length - 1])];
 }
 
+function defaultRange(payload) {
+  const [start, end] = fullRange(payload.weeks);
+  return [payload.default_view_start_date > start ? payload.default_view_start_date : start, end];
+}
+
+function trailingRange(weeks, years) {
+  const [start, end] = fullRange(weeks);
+  const cutoff = utcDate(end);
+  // Calendar-year window anchored to the data, never to today's date or a prior zoom.
+  const month = cutoff.getUTCMonth();
+  cutoff.setUTCFullYear(cutoff.getUTCFullYear() - years);
+  if (cutoff.getUTCMonth() !== month) cutoff.setUTCDate(0); // Leap-day clamp.
+  return [isoDate(cutoff) > start ? isoDate(cutoff) : start, end];
+}
+
+function rangeButtons(payload) {
+  const choices = [
+    ["2021+", defaultRange(payload)],
+    ...[1, 3, 5, 10].map((years) => [`${years}Y`, trailingRange(payload.weeks, years)]),
+    ["All", fullRange(payload.weeks)],
+  ];
+  return choices.map(([label, range]) => ({
+    label,
+    method: "relayout",
+    args: [{ "xaxis.range": range, "xaxis.autorange": false }],
+  }));
+}
+
 function stepX(weeks) {
   return weeks.flatMap((week, index) => [week, dateAfterWeek(weeks[index])]);
 }
@@ -254,7 +282,7 @@ function updateSummary(payload, series) {
   latestCount.textContent = fmtInt(series.counts[latestIndex]);
   slowDouble.textContent = doublingText(slowYears);
   fastDouble.textContent = doublingText(fastYears);
-  fitNote.textContent = `Sequential robust weighted fit: orange is the first slow exponential (${doublingText(slowYears)}); black adds an exponential fit to the residual (${doublingText(fastYears)}).`;
+  fitNote.textContent = `Fit from ${payload.fit_start_date || payload.start_date}: orange is the first slow exponential (${doublingText(slowYears)}); black adds an exponential fit to the residual (${doublingText(fastYears)}). Earlier counts are available with 10Y or All.`;
   updatedAt.textContent = `Updated ${payload.generated_at_utc.replace("T", " ").replace("+00:00", " UTC")}`;
 }
 
@@ -264,7 +292,7 @@ function render() {
   const weeks = payload.weeks;
   updateSummary(payload, series);
   const stepWeeks = stepX(weeks);
-  const initialRange = fullRange(weeks);
+  const initialRange = defaultRange(payload);
   const { ticks, text } = adaptiveTicks(initialRange);
 
   const traces = [
@@ -322,23 +350,6 @@ function render() {
       fixedrange: false,
       range: initialRange,
       tickfont: { size: 20 },
-      rangeselector: {
-        x: 0,
-        y: 1.08,
-        xanchor: "left",
-        yanchor: "bottom",
-        bgcolor: "rgba(255, 255, 255, 0.84)",
-        activecolor: "#dce7ef",
-        bordercolor: "#c8d0d7",
-        borderwidth: 1,
-        font: { size: 13, color: colors.black },
-        buttons: [
-          { count: 1, label: "1Y", step: "year", stepmode: "backward" },
-          { count: 3, label: "3Y", step: "year", stepmode: "backward" },
-          { count: 5, label: "5Y", step: "year", stepmode: "backward" },
-          { label: "All", step: "all" },
-        ],
-      },
       rangeslider: {
         visible: true,
         thickness: 0.08,
@@ -358,6 +369,20 @@ function render() {
       tickfont: { size: 20 },
       automargin: true,
     },
+    updatemenus: [{
+      type: "buttons",
+      direction: "right",
+      x: 0,
+      y: 1.08,
+      xanchor: "left",
+      yanchor: "bottom",
+      bgcolor: "rgba(255, 255, 255, 0.84)",
+      bordercolor: "#c8d0d7",
+      borderwidth: 1,
+      font: { size: 13, color: colors.black },
+      showactive: false,
+      buttons: rangeButtons(payload),
+    }],
     shapes: yearShapes(weeks),
   };
 

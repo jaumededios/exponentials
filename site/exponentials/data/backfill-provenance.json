@@ -27,5 +27,23 @@
       "2026-10-26",
       "2026-11-02"
     ]
+  },
+  "history_extension": {
+    "reason": "Expose 2010 onward observations behind All/10Y, preserving the May 2021 default view and fitting window.",
+    "start_date": "2010-01-04",
+    "latest_complete_week": "2026-11-02",
+    "weeks": 879,
+    "all_papers": 692019,
+    "math_IT_papers": 53405,
+    "fit_start_date": "2021-05-03",
+    "default_view_start_date": "2021-05-03",
+    "weekly_csv_sha256": "44e39376efdf3c125afca7663c1816975cd997835aca604d2737d41dc06bd9ab",
+    "excluded_partial_dates": [
+      "2010-01-01",
+      "2010-01-02",
+      "2010-01-03"
+    ],
+    "excluded_provisional_week": "2026-11-09",
+    "note": "Only complete Monday-Sunday observed weeks are charted. Historical counts do not affect fitting inputs; curves are null before May 3, 2021. Source and observation details above apply to this extension."
   }
 }
