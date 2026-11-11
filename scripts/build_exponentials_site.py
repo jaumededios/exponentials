@@ -30,6 +30,16 @@ API_BASE_URL = "https://export.arxiv.org/api/query"
 RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
 MAX_API_RETRY_DELAY_SECONDS = 300.0
 MIN_API_BATCH_SIZE = 100
+CATEGORY_ALIASES = {
+    "math-ph": "math.MP",
+    "cs.IT": "math.IT",
+    "stat.TH": "math.ST",
+    "cs.NA": "math.NA",
+}
+API_CATEGORY_QUERIES = (
+    "cat:math*",
+    "(" + " OR ".join(f"cat:{category}" for category in CATEGORY_ALIASES) + ")",
+)
 DAYS_PER_YEAR = 365.2425
 YEAR_ZERO = dt.date(2023, 1, 1)
 
@@ -127,13 +137,13 @@ def math_categories(categories: str) -> list[str]:
         {
             canonical_category(category)
             for category in categories.split()
-            if category.startswith("math.") or category == "math-ph"
+            if canonical_category(category).startswith("math.")
         }
     )
 
 
 def canonical_category(category: str) -> str:
-    return "math.MP" if category == "math-ph" else category
+    return CATEGORY_ALIASES.get(category, category)
 
 
 def parse_v1_date(record: dict[str, Any]) -> dt.date | None:
@@ -250,9 +260,9 @@ def fetch_atom_root(
                 raise
             exponential_delay = retry_backoff_seconds * (2**attempt)
             server_delay = retry_after_seconds(error) or 0.0
-            delay = min(
-                MAX_API_RETRY_DELAY_SECONDS,
-                max(exponential_delay, server_delay),
+            delay = max(
+                min(MAX_API_RETRY_DELAY_SECONDS, exponential_delay),
+                server_delay,
             )
             print(
                 f"arXiv API request failed ({error}); "
@@ -333,7 +343,7 @@ def fetch_query(
                 raise
             batch_size = max(MIN_API_BATCH_SIZE, batch_size // 2)
             print(f"reducing arXiv page size to {batch_size}", file=sys.stderr)
-            time.sleep(api_sleep_seconds)
+            time.sleep(max(api_sleep_seconds, retry_after_seconds(error) or 0.0))
             continue
         if total is None:
             total = int(root.findtext(OPENSEARCH_NS + "totalResults"))
@@ -354,16 +364,10 @@ def entry_id(entry: ET.Element) -> str:
 
 
 def entry_categories(entry: ET.Element) -> list[str]:
-    return sorted(
-        {
-            node.attrib["term"]
-            if node.attrib["term"] != "math-ph"
-            else "math.MP"
-            for node in entry.findall(ATOM_NS + "category")
-            if node.attrib.get("term")
-            and (node.attrib["term"].startswith("math.") or node.attrib["term"] == "math-ph")
-        }
-    )
+    return math_categories(" ".join(
+        node.attrib.get("term", "")
+        for node in entry.findall(ATOM_NS + "category")
+    ))
 
 
 def entry_published(entry: ET.Element) -> dt.datetime | None:
@@ -421,7 +425,9 @@ def refresh_from_api(
         date_filter = f"submittedDate:[{start_stamp} TO {end_stamp}]"
         entries_by_id: dict[str, ET.Element] = {}
         # Keep requests bounded even when recovering months of missed refreshes.
-        for category_query in ("cat:math*", "cat:math-ph"):
+        # The search API omits redundant aliases from Atom categories and a
+        # math wildcard does not include every alias-only paper (notably cs.IT).
+        for category_query in API_CATEGORY_QUERIES:
             query = f"{category_query} AND {date_filter}"
             queries.append(query)
             for entry in fetch_query(

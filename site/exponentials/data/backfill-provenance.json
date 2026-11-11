@@ -1,0 +1,31 @@
+{
+  "reason": "Restore complete mathematics category coverage, including Information Theory aliases.",
+  "start_date": "2021-05-03",
+  "latest_complete_week": "2026-11-02",
+  "all_papers_before": 299852,
+  "all_papers_after": 302448,
+  "math_IT_before": 19214,
+  "math_IT_after": 21900,
+  "weekly_csv_sha256": "44e39376efdf3c125afca7663c1816975cd997835aca604d2737d41dc06bd9ab",
+  "sources": [
+    "https://www.kaggle.com/datasets/Cornell-University/arxiv/versions/311",
+    "https://huggingface.co/datasets/librarian-bots/arxiv-metadata-snapshot/tree/c428226b689a0e17db2cd55265133b9eca15d97f",
+    "https://info.arxiv.org/help/oa/index.html"
+  ],
+  "oai_modification_dates": [
+    "2026-10-20",
+    "2026-11-11"
+  ],
+  "observed_at_utc": "2026-11-11T05:28:02.115440+00:00",
+  "validation": "Both complete metadata snapshots reconcile to identical paper IDs, original UTC submission timestamps and mathematics category sets after global OAI updates.",
+  "live_api_validation": {
+    "verified_at_utc": "2026-11-11T05:40:11.135775+00:00",
+    "matching_series_per_week": 33,
+    "weeks": [
+      "2026-10-12",
+      "2026-10-19",
+      "2026-10-26",
+      "2026-11-02"
+    ]
+  }
+}

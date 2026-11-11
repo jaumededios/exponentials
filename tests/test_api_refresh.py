@@ -137,9 +137,9 @@ class RefreshTests(unittest.TestCase):
         queries = [call.args[0] for call in fetch.call_args_list]
         self.assertEqual(queries, [
             'cat:math* AND submittedDate:[202611020000 TO 202611090000]',
-            'cat:math-ph AND submittedDate:[202611020000 TO 202611090000]',
+            '(cat:math-ph OR cat:cs.IT OR cat:stat.TH OR cat:cs.NA) AND submittedDate:[202611020000 TO 202611090000]',
             'cat:math* AND submittedDate:[202611090000 TO 202611160000]',
-            'cat:math-ph AND submittedDate:[202611090000 TO 202611160000]',
+            '(cat:math-ph OR cat:cs.IT OR cat:stat.TH OR cat:cs.NA) AND submittedDate:[202611090000 TO 202611160000]',
         ])
         self.assertEqual(stats['api_unique_entries_fetched'], 2)
 

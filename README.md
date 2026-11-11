@@ -6,6 +6,19 @@ fits sequential two-exponential models, and serves a static Plotly site.
 Weekly bins start on Monday, which avoids the daily arXiv announcement hump.
 The current partial week is skipped.
 
+Counts include primary and cross-listed math categories. Official aliases are
+normalized before filtering: `math-ph` to `math.MP`, `cs.IT` to `math.IT`,
+`stat.TH` to `math.ST`, and `cs.NA` to `math.NA`. Each paper contributes once
+to each matching category and once to All math, so category totals overlap.
+The API queries explicitly cover these aliases because a math wildcard alone
+can miss alias-only papers. This also prevents Information Theory from being
+silently replaced with zeros when the API returns `cs.IT` instead of `math.IT`.
+
+The November 2026 alias repair rebuilt the existing chart range from validated
+metadata snapshots reconciled with current arXiv OAI-PMH records. The source
+versions, date range, and aggregate counts are recorded in
+`site/exponentials/data/backfill-provenance.json`.
+
 ## Setup
 
 ```bash
