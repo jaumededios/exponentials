@@ -8,6 +8,7 @@ import csv
 import datetime as dt
 import email.utils
 import hashlib
+import http.client
 import json
 import math
 import re
@@ -116,6 +117,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=20260628)
     parser.add_argument("--max-slow-rate-per-year", type=float, default=1.0)
     parser.add_argument("--max-fast-rate-per-year", type=float, default=12.0)
+    parser.add_argument("--refresh-feed", choices=("oai", "atom"), default="oai")
     parser.add_argument("--skip-api-refresh", action="store_true")
     return parser.parse_args()
 
@@ -290,10 +292,10 @@ def retry_after_seconds(error: Exception) -> float | None:
 def is_retryable_api_error(error: Exception) -> bool:
     if isinstance(error, urllib.error.HTTPError):
         return error.code in RETRYABLE_HTTP_STATUS_CODES
-    return isinstance(error, (urllib.error.URLError, TimeoutError, ET.ParseError, IncompleteApiResponse))
+    return isinstance(error, (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ET.ParseError, IncompleteApiResponse))
 
 
-def fetch_atom_root(
+def fetch_xml_root(
     request: urllib.request.Request,
     max_retries: int,
     retry_backoff_seconds: float,
@@ -306,7 +308,7 @@ def fetch_atom_root(
             if validate is not None:
                 validate(root)
             return root
-        except (urllib.error.URLError, TimeoutError, ET.ParseError, IncompleteApiResponse) as error:
+        except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ET.ParseError, IncompleteApiResponse) as error:
             if not is_retryable_api_error(error) or attempt >= max_retries:
                 raise
             exponential_delay = retry_backoff_seconds * (2**attempt)
@@ -322,6 +324,10 @@ def fetch_atom_root(
             )
             time.sleep(delay)
     raise RuntimeError("unreachable arXiv API retry state")
+
+
+# Kept for callers and tests using the legacy Atom helper.
+fetch_atom_root = fetch_xml_root
 
 
 def fetch_query(
@@ -387,7 +393,7 @@ def fetch_query(
         print(f"arXiv: {query}, offset {start}, page size {batch_size}", flush=True)
         try:
             root = fetch_atom_root(request, max_retries, retry_backoff_seconds, validate_page)
-        except (urllib.error.URLError, TimeoutError, ET.ParseError, IncompleteApiResponse) as error:
+        except (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ET.ParseError, IncompleteApiResponse) as error:
             # Large responses can repeatedly fail upstream. Retain completed pages
             # and retry only this offset with a smaller request, never silently skip it.
             if not is_retryable_api_error(error) or batch_size <= MIN_API_BATCH_SIZE:
@@ -523,6 +529,61 @@ def refresh_from_api(
         "refreshed_weeks": [week.isoformat() for week in refresh_weeks],
         "api_unique_entries_fetched": unique_entries,
         "api_queries": queries,
+    }
+
+
+def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff):
+    # Keep the module beside this script; tests also import this file by path.
+    module_dir = str(Path(__file__).resolve().parent)
+    if module_dir not in sys.path:
+        sys.path.insert(0, module_dir)
+    from oai_refresh import records
+
+    if first > last:
+        return {"refreshed_weeks": []}
+    if (today - last).days < 8:
+        raise ValueError("Wait at least one day after week end for arXiv announcement and metadata lag")
+    refresh_weeks = week_range(first, last)
+    staged = {week: {"all": 0} for week in refresh_weeks}
+    until = today
+    total = 0
+
+    def fetch(request):
+        return fetch_xml_root(request, retries, backoff)
+
+    # Use update dates for selection, but UTC v1 dates for binning.
+    # Include subsequent datestamps to catch announcements after a week ends.
+    for record in records(first, until, fetch, lambda: time.sleep(max(3.1, delay))):
+        if record.published is None:
+            continue
+        bucket = staged.get(monday_start(record.published))
+        categories = math_categories(record.categories)
+        if bucket is None or not categories:
+            continue
+        total += 1
+        bucket["all"] += 1
+        for cat in categories:
+            bucket[cat] = bucket.get(cat, 0) + 1
+
+    week_index = {week: index for index, week in enumerate(weeks)}
+    for week, bucket in staged.items():
+        if not bucket["all"]:
+            raise IncompleteApiResponse(f"No math papers for OAI week {week}; retaining published JSON")
+        old = counts["all"][week_index[week]]
+        if old and abs(bucket["all"] - old) > 0.10 * old:
+            raise IncompleteApiResponse(f"Unexpected change in OAI math count for {week}: {old} to {bucket['all']}")
+        print(f"OAI week {week}: {bucket['all']:,} unique math papers", flush=True)
+    # Nothing is applied before all pages and weeks pass validation.
+    categories = counts.keys() | {category for bucket in staged.values() for category in bucket}
+    for category in categories:
+        values = counts.setdefault(category, empty_counts(weeks))
+        for week, bucket in staged.items():
+            values[week_index[week]] = bucket.get(category, 0)
+    return {
+        "refreshed_weeks": [week.isoformat() for week in refresh_weeks],
+        "api_unique_entries_fetched": total,
+        "feed": "OAI-PMH arXivRaw",
+        "oai_datestamps_through": until.isoformat(),
     }
 
 
@@ -909,6 +970,8 @@ def main() -> None:
     if args.api_retry_backoff_seconds < 0:
         raise SystemExit("--api-retry-backoff-seconds must not be negative")
     newest_complete_week = latest_complete_week(args.today)
+    if args.refresh_feed == "oai" and not args.skip_api_refresh and args.today.weekday() == 0:
+        newest_complete_week -= dt.timedelta(days=7)
     existing = load_existing(args.output)
     if args.counts_csv is not None:
         weeks, counts = load_counts_csv(args.counts_csv, args.start_date, newest_complete_week)
@@ -944,7 +1007,19 @@ def main() -> None:
         first_refresh_week = min(lookback_start, seed_lookback_start)
     else:
         first_refresh_week = lookback_start
-    if not args.skip_api_refresh:
+    existing_stats = {}
+    if source_mode == "existing_site_json" and args.output.is_file():
+        existing_stats = json.loads(args.output.read_text(encoding="utf-8")).get("api_refresh", {})
+    if not args.skip_api_refresh and args.refresh_feed == "oai":
+        cutover = parse_iso_date(existing_stats["oai_history_start"]) if "oai_history_start" in existing_stats else (
+            seed_latest_week + dt.timedelta(days=7) if existing is not None and source_mode == "existing_site_json" else first_refresh_week
+        )
+        api_stats = refresh_from_oai(
+            weeks, counts, max(first_refresh_week, cutover), newest_complete_week, args.today,
+            args.api_sleep_seconds, args.api_max_retries, args.api_retry_backoff_seconds,
+        )
+        api_stats["oai_history_start"] = cutover.isoformat()
+    elif not args.skip_api_refresh:
         api_stats = refresh_from_api(
             weeks,
             counts,
@@ -956,6 +1031,8 @@ def main() -> None:
         )
     else:
         api_stats = {"refreshed_weeks": [], "api_unique_entries_fetched": 0}
+        if "oai_history_start" in existing_stats and source_mode == "existing_site_json":
+            api_stats["oai_history_start"] = existing_stats["oai_history_start"]
     api_stats["source_mode"] = source_mode
     write_site_data(args.output, weeks, counts, args, api_stats)
     site_dir = args.output.parent.parent

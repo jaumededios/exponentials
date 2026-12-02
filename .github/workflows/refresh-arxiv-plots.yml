@@ -22,6 +22,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -47,7 +48,7 @@ jobs:
           node tests/test_app_routes.js
 
       - name: Build static site data
-        run: python scripts/build_exponentials_site.py
+        run: python scripts/build_exponentials_site.py --refresh-feed oai
 
       - name: Commit refreshed data
         run: |

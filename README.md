@@ -79,33 +79,22 @@ Refresh it locally with:
 .venv/bin/python scripts/build_exponentials_site.py
 ```
 
-The builder scans the metadata snapshot, refreshes recent complete weeks from
-the arXiv API, and reruns the sequential fit: first a slow exponential, then a
-fast exponential on the residual. It intentionally skips the current partial
-week. Recent complete weeks are re-fetched to absorb arXiv API lag. Fits use
-500 smart random starts per stage.
+The default updater uses arXiv's official OAI-PMH arXivRaw metadata feed.
+It enumerates the relevant record **update** dates through the run date, then
+bins by the UTC **first-version** submission date. It counts primary and
+cross-listed categories with the same aliases as the historical import.
+It leaves at least one day after the week ends for announcement lag and
+rechecks recent complete weeks. The migration leaves the previously published
+counts untouched: only weeks from the OAI cutover onward are refreshed.
+The Atom updater remains available explicitly as `--refresh-feed atom`.
 
-The GitHub Action in `.github/workflows/refresh-arxiv-plots.yml` runs on push,
-manually, and every Tuesday UTC. On GitHub it rebuilds the JSON, using the
-committed JSON as the seed if the full metadata snapshot is not present, commits
-the refreshed JSON back to the repository, then uploads `site/exponentials/` and
-deploys it to GitHub Pages. The site/action path serves JSON and renders in the
-browser with Plotly; it does not generate matplotlib PNGs. In the repository
-settings, set Pages to deploy from GitHub Actions.
-
-Refreshes use separate Monday–Sunday queries and 500-paper pages, rather than
-one increasingly large query when several weekly runs have been missed.
-Queries include the following Monday's midnight, then exclude that exact
-boundary locally, so Sunday's final 59 seconds are not lost.
-Transient arXiv API failures (including rate limits and 5xx responses) are
-retried with exponential backoff. If a page still fails, the builder reduces its
-size (down to 100 papers) and retries the same offset without dropping papers.
-Incomplete or inconsistent responses fail the build rather than publishing
-partial counts. Counts are replaced only after all requested weeks succeed,
-and the final JSON is written atomically. A failed build leaves the previously
-deployed site intact. When using the existing JSON seed, `--skip-api-refresh`
-only refits existing data; it does not add empty weeks or advance their
-freshness date.
+GitHub Actions refits the data and deploys the static site as before. Each
+OAI request waits for the preceding one; transient errors are retried with
+backoff, respecting Retry-After. Missing pages, invalid pagination and empty
+math weeks fail closed. The previous site and its data stay up on failure.
+A failed week is included the next time a refresh succeeds. Metadata dates can
+change after publication, so overlap counts from OAI and the legacy Atom feed
+need not be exactly identical.
 
 Run the regression tests with:
 

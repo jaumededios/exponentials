@@ -78,7 +78,7 @@ class HistoryAndFitTests(unittest.TestCase):
 
     def test_normal_refresh_preserves_history_and_catches_up_from_seed(self):
         with tempfile.TemporaryDirectory() as directory:
-            args = self.args(directory)
+            args = self.args(directory, "--refresh-feed", "atom")
             weeks = builder.week_range(dt.date(2010, 1, 4), dt.date(2026, 10, 12))
             counts = {'all': list(range(len(weeks)))}
             old = copy.deepcopy(counts)
@@ -97,7 +97,7 @@ class HistoryAndFitTests(unittest.TestCase):
 
     def test_csv_seed_also_catches_up_from_its_last_observed_week(self):
         with tempfile.TemporaryDirectory() as directory:
-            args = self.args(directory, '--counts-csv', str(Path(directory) / 'weekly.csv'))
+            args = self.args(directory, '--refresh-feed', 'atom', '--counts-csv', str(Path(directory) / 'weekly.csv'))
             weeks = builder.week_range(dt.date(2010, 1, 4), dt.date(2026, 9, 7))
             with (
                 mock.patch.object(builder, 'parse_args', return_value=args),
