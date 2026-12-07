@@ -282,7 +282,7 @@ function updateSummary(payload, series) {
   latestCount.textContent = fmtInt(series.counts[latestIndex]);
   slowDouble.textContent = doublingText(slowYears);
   fastDouble.textContent = doublingText(fastYears);
-  const cutoff = payload.fit_end_date_exclusive ? ` to before ${payload.fit_end_date_exclusive} (complete weeks only)` : "";
+  const cutoff = payload.fit_end_date_exclusive ? ` to before ${payload.fit_end_date_exclusive} (complete weeks only; later counts are shown but not fitted)` : "";
   fitNote.textContent = `Fit from ${payload.fit_start_date || payload.start_date}${cutoff}: orange is the first slow exponential (${doublingText(slowYears)}); black adds an exponential fit to the residual (${doublingText(fastYears)}). Earlier counts are available with 10Y or All.`;
   updatedAt.textContent = `Updated ${payload.generated_at_utc.replace("T", " ").replace("+00:00", " UTC")}`;
 }
