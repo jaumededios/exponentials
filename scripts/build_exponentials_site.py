@@ -46,6 +46,7 @@ DAYS_PER_YEAR = 365.2425
 YEAR_ZERO = dt.date(2023, 1, 1)
 DEFAULT_HISTORY_START = dt.date(2010, 1, 4)  # First complete Monday–Sunday week.
 DEFAULT_FIT_START = dt.date(2021, 5, 3)
+DEFAULT_FIT_END = dt.date(2026, 10, 1)  # arXiv submission-rate policy (exclusive).
 
 CATEGORY_LABELS = {
     "all": "All math",
@@ -107,6 +108,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--start-date", type=parse_iso_date, default=DEFAULT_HISTORY_START)
     parser.add_argument("--fit-start-date", type=parse_iso_date, default=DEFAULT_FIT_START)
+    parser.add_argument("--fit-end-date", type=parse_iso_date, default=DEFAULT_FIT_END,
+                        help="Exclusive fitting cutoff; only full weeks before it are used")
     parser.add_argument("--today", type=parse_iso_date, default=dt.datetime.now(dt.UTC).date())
     parser.add_argument("--refresh-lookback-weeks", type=int, default=3)
     parser.add_argument("--api-sleep-seconds", type=float, default=3.1)
@@ -890,12 +893,19 @@ def write_site_data(
     api_stats: dict[str, Any],
 ) -> None:
     fit_offset = next((index for index, week in enumerate(weeks) if week >= args.fit_start_date), len(weeks))
-    if len(weeks) - fit_offset < 2:
+    # The Monday–Sunday bin must end before the cutoff, not just start before it.
+    fit_stop = next(
+        (index for index, week in enumerate(weeks) if week + dt.timedelta(days=7) > args.fit_end_date),
+        len(weeks),
+    )
+    if fit_stop - fit_offset < 2:
         raise ValueError("at least two complete weeks are required in the fitting window")
     output: dict[str, Any] = {
         "generated_at_utc": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "start_date": weeks[0].isoformat(),
         "fit_start_date": weeks[fit_offset].isoformat(),
+        "fit_end_date_exclusive": args.fit_end_date.isoformat(),
+        "fit_last_week": weeks[fit_stop - 1].isoformat(),
         "default_view_start_date": weeks[fit_offset].isoformat(),
         "latest_complete_week": weeks[-1].isoformat(),
         "week_start_convention": "Monday",
@@ -914,17 +924,17 @@ def write_site_data(
         print(f"fit {series_id}: {sum(values):,} papers")
         fit = fit_counts(
             series_id,
-            weeks[fit_offset:],
-            values[fit_offset:],
+            weeks[fit_offset:fit_stop],
+            values[fit_offset:fit_stop],
             args.seed,
             args.random_starts,
             args.max_nfev,
             args.max_slow_rate_per_year,
             args.max_fast_rate_per_year,
         )
-        # Earlier observations are available for exploration, not fitted or extrapolated.
+        # Keep the full observed series without extrapolating the fit.
         for key in ("slow", "fast", "total_fit"):
-            fit[key] = [None] * fit_offset + fit[key]
+            fit[key] = [None] * fit_offset + fit[key] + [None] * (len(weeks) - fit_stop)
         output["series"][series_id] = {
             "id": series_id,
             "label": label_for(series_id),

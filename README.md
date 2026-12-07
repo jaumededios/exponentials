@@ -12,10 +12,10 @@ calendar years ending at the latest complete data boundary, or **All** for the
 full history; **2021+** restores the default. These buttons are anchored to the
 data, not today's date or a previous zoom.
 
-The fitting window remains **May 3, 2021 onward**. Earlier observations do not
-affect either fit, and fitted curves are not extrapolated into that earlier
-history. The incremental updater retains all historical weeks while refreshing
-recent complete weeks and extending the same fitting window as new data arrives.
+The fitting window uses complete weeks from **May 3, 2021** to before **October 1, 2026**, the start of [arXiv’s updated submission rate limit](https://blog.arxiv.org/2026/10/01/updated-rate-limit-policy/).
+The last fitted week is September 21–27. The September 28–October 4 bin
+straddles the cutoff and is not fitted. Weekly counts still update and remain
+visible outside the window, without extrapolating the fits.
 January 1–3, 2010 are present in the separate daily-count export but omitted from
 this weekly chart because they are only part of the week beginning December 28.
 
@@ -45,7 +45,8 @@ and union bounds, contiguous Monday dates, and complete non-provisional weeks.
 It fails on incomplete requested coverage rather than inventing zeros. The
 committed JSON then serves as the seed for ordinary automated refreshes.
 `--start-date` is the history-import boundary (default `2010-01-04`);
-`--fit-start-date` is independent (default `2021-05-03`). Existing JSON history
+`--fit-start-date` (default `2021-05-03`) and `--fit-end-date` (exclusive,
+default `2026-10-01`) only affect fitting. Existing JSON history
 is retained as-is rather than truncated by the import setting.
 
 ## Setup

@@ -180,11 +180,27 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(builder.entry_id(paper('math/0501234v2')), 'math/0501234')
         self.assertEqual(builder.entry_id(paper('2611.00001v2')), '2611.00001')
 
+    def test_fit_excludes_week_straddling_cutoff_and_retains_all_counts(self):
+        weeks = builder.week_range(dt.date(2026, 9, 7), dt.date(2026, 10, 5))
+        counts = {'all': [10, 20, 30, 4000, 5000]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'series.json'
+            with mock.patch('sys.argv', ['build', '--random-starts', '0']):
+                args = builder.parse_args()
+            fitted = {'slow': [1, 2, 3], 'fast': [4, 5, 6], 'total_fit': [5, 7, 9]}
+            with mock.patch.object(builder, 'fit_counts', return_value=fitted) as fit:
+                builder.write_site_data(path, weeks, counts, args, {})
+            payload = json.loads(path.read_text())
+            self.assertEqual(fit.call_args.args[1:3], (weeks[:3], counts['all'][:3]))
+            self.assertEqual(payload['fit_last_week'], '2026-09-21')
+            self.assertEqual(payload['series']['all']['counts'], counts['all'])
+            self.assertEqual(payload['series']['all']['total_fit'], [5, 7, 9, None, None])
+
     def test_output_write_failure_preserves_existing_json(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'series.json'
             path.write_text('original data')
-            with mock.patch('sys.argv', ['build']):
+            with mock.patch('sys.argv', ['build', '--fit-end-date', '2027-01-01']):
                 args = builder.parse_args()
             with (
                 mock.patch.object(builder, 'fit_counts', return_value={'slow': [], 'fast': [], 'total_fit': []}),
