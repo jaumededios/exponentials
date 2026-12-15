@@ -8,7 +8,7 @@ from xml.etree import ElementTree as ET
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import build_exponentials_site as build
-from oai_refresh import OAI, Record, records
+from oai_refresh import OAI, Record, harvest, records
 
 
 def page(item, *, token="", cursor=None, total=None, stamp="2026-11-30"):
@@ -52,10 +52,46 @@ class OaiTests(unittest.TestCase):
                 it = iter(pages)
                 list(records(self.start, self.today, lambda _: next(it), lambda: None))
 
+    def test_bad_walk_is_discarded_and_restarted_in_disjoint_windows(self):
+        pages = iter([
+            page("discard-me", stamp="2026-11-30", token="next"),
+            page("discard-me", stamp="2026-11-30"),
+            page("a", stamp="2026-11-30"),
+            page("b", stamp="2026-12-01"),
+        ])
+        seen_urls = []
+        def fetch(req):
+            seen_urls.append(req.full_url)
+            return next(pages)
+
+        start = dt.date(2026, 11, 30)
+        until = dt.date(2026, 12, 1)
+        result = list(harvest(start, until, fetch, lambda: None, lambda _: None))
+        self.assertEqual([r.identifier for r in result], ["a", "b"])
+        self.assertIn("from=2026-11-30&until=2026-11-30", seen_urls[2])
+        self.assertIn("from=2026-12-01&until=2026-12-01", seen_urls[3])
+
+    def test_repeated_invalid_day_still_fails(self):
+        start = dt.date(2026, 11, 30)
+        calls = []
+        def fetch(req):
+            calls.append(req.full_url)
+            return page("outside", stamp="2026-11-29")
+        with self.assertRaisesRegex(ValueError, "outside"):
+            list(harvest(start, start, fetch, lambda: None, lambda _: None))
+        self.assertEqual(calls, [calls[0], calls[0]])
+
+    def test_duplicate_between_windows_fails_closed(self):
+        start = dt.date(2026, 11, 23)
+        until = dt.date(2026, 11, 30)
+        pages = iter([page("same", stamp="2026-11-23"), page("same")])
+        with self.assertRaisesRegex(ValueError, "moved across windows"):
+            list(harvest(start, until, lambda _: next(pages), lambda: None))
+
     def test_preserve_history_and_apply_canonical_aliases_once(self):
         old = self.start - dt.timedelta(days=7)
         counts = {"all": [20, 0], "math.IT": [7, 0]}
-        with patch("oai_refresh.records", return_value=[
+        with patch("oai_refresh.harvest", return_value=[
             Record("a", self.start, "cs.IT math.IT math.AP"),
             Record("b", self.start + dt.timedelta(days=7), "math.AP"),
         ]):
@@ -67,6 +103,6 @@ class OaiTests(unittest.TestCase):
             yield Record("a", self.start, "math.IT")
             raise ValueError("bad last page")
         counts = {"all": [20], "math.IT": [7]}
-        with patch("oai_refresh.records", return_value=fail_late()), self.assertRaises(ValueError):
+        with patch("oai_refresh.harvest", return_value=fail_late()), self.assertRaises(ValueError):
             build.refresh_from_oai([self.start], counts, self.start, self.start, self.today, 3, 0, 0)
         self.assertEqual(counts, {"all": [20], "math.IT": [7]})

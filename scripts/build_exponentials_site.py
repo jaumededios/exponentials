@@ -540,7 +540,7 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
     module_dir = str(Path(__file__).resolve().parent)
     if module_dir not in sys.path:
         sys.path.insert(0, module_dir)
-    from oai_refresh import records
+    from oai_refresh import harvest
 
     if first > last:
         return {"refreshed_weeks": []}
@@ -548,7 +548,7 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
         raise ValueError("Wait at least one day after week end for arXiv announcement and metadata lag")
     refresh_weeks = week_range(first, last)
     staged = {week: {"all": 0} for week in refresh_weeks}
-    until = today
+    until = today - dt.timedelta(days=1)
     total = 0
 
     def fetch(request):
@@ -556,7 +556,7 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
 
     # Use update dates for selection, but UTC v1 dates for binning.
     # Include subsequent datestamps to catch announcements after a week ends.
-    for record in records(first, until, fetch, lambda: time.sleep(max(3.1, delay))):
+    for record in harvest(first, until, fetch, lambda: time.sleep(max(3.1, delay))):
         if record.published is None:
             continue
         bucket = staged.get(monday_start(record.published))

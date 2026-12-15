@@ -81,7 +81,7 @@ Refresh it locally with:
 ```
 
 The default updater uses arXiv's official OAI-PMH arXivRaw metadata feed.
-It enumerates the relevant record **update** dates through the run date, then
+It enumerates the relevant record **update** dates through the preceding UTC day, then
 bins by the UTC **first-version** submission date. It counts primary and
 cross-listed categories with the same aliases as the historical import.
 It leaves at least one day after the week ends for announcement lag and
@@ -89,10 +89,14 @@ rechecks recent complete weeks. The migration leaves the previously published
 counts untouched: only weeks from the OAI cutover onward are refreshed.
 The Atom updater remains available explicitly as `--refresh-feed atom`.
 
-GitHub Actions refits the data and deploys the static site as before. Each
-OAI request waits for the preceding one; transient errors are retried with
-backoff, respecting Retry-After. Missing pages, invalid pagination and empty
-math weeks fail closed. The previous site and its data stay up on failure.
+GitHub Actions attempts the refresh on Tuesday, Wednesday, and Thursday.
+Extra runs skip upstream requests when the committed data is current, and
+retry publishing without rebuilding if the public JSON differs from the seed.
+Each OAI request waits for the preceding one; transient errors are retried
+with backoff, respecting Retry-After. The harvester uses bounded date windows.
+It discards an inconsistent page walk and retries smaller windows from their
+first page, rather than silently skipping duplicates. Persistent errors, invalid
+pagination and empty math weeks fail closed, leaving the previous site intact.
 A failed week is included the next time a refresh succeeds. Metadata dates can
 change after publication, so overlap counts from OAI and the legacy Atom feed
 need not be exactly identical.

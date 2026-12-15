@@ -10,6 +10,7 @@ from dataclasses import dataclass
 ENDPOINT = "https://oaipmh.arxiv.org/oai"
 OAI = "{http://www.openarchives.org/OAI/2.0/}"
 RAW = "{http://arxiv.org/OAI/arXivRaw/}"
+PREFIX = "oai:arXiv.org:"
 
 
 @dataclass(frozen=True)
@@ -65,10 +66,15 @@ def records(start, until, fetch, pause):
             header = entry.find(OAI + "header")
             if header is None:
                 raise ValueError("OAI record has no header")
-            identifier = header.findtext(OAI + "identifier", "").removeprefix("oai:arXiv.org:")
+            raw_identifier = header.findtext(OAI + "identifier", "")
+            identifier = raw_identifier.removeprefix(PREFIX)
+            if not raw_identifier.startswith(PREFIX) or not identifier:
+                raise ValueError(f"Invalid OAI identifier at cursor {offset}: {raw_identifier!r}")
             stamp = dt.date.fromisoformat(header.findtext(OAI + "datestamp", ""))
-            if not identifier or identifier in seen_records or not start <= stamp <= until:
-                raise ValueError("Unexpected OAI record identifier or datestamp")
+            if not start <= stamp <= until:
+                raise ValueError(f"OAI record {identifier} dated {stamp} outside {start}–{until}")
+            if identifier in seen_records:
+                raise ValueError(f"Duplicate OAI record {identifier} ({stamp}) at cursor {offset}")
             seen_records.add(identifier)
             if header.get("status") == "deleted":
                 yield Record(identifier, None, "")
@@ -96,3 +102,37 @@ def records(start, until, fetch, pause):
             raise ValueError("Invalid continuation in OAI enumeration")
         seen_tokens.add(token)
         pause()
+
+
+def harvest(start, until, fetch, pause, warn=print):
+    """Harvest bounded windows; discard and bisect structurally invalid walks.
+
+    A resumption token uses offsets, so changes while harvesting can corrupt a
+    walk. Never reuse part of that walk or turn duplicate IDs into silent
+    undercounts. A one-day window is retried once from its first page.
+    """
+    def complete_window(first, last):
+        pause()
+        try:
+            batch = list(records(first, last, fetch, pause))
+        except ValueError as error:
+            warn(f"OAI window {first}–{last} failed validation: {error}; restarting")
+            if first == last:
+                pause()
+                yield from list(records(first, last, fetch, pause))
+                return
+            middle = first + (last - first) // 2
+            yield from complete_window(first, middle)
+            yield from complete_window(middle + dt.timedelta(days=1), last)
+        else:
+            yield from batch
+
+    seen = set()
+    while start <= until:
+        end = min(start + dt.timedelta(days=6), until)
+        for record in complete_window(start, end):
+            if record.identifier in seen:
+                raise ValueError(f"OAI record moved across windows: {record.identifier}")
+            seen.add(record.identifier)
+            yield record
+        start = end + dt.timedelta(days=1)

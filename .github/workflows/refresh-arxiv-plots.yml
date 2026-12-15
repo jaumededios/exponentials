@@ -7,8 +7,9 @@ on:
       - main
       - master
   schedule:
-    # Tuesday UTC, after the previous Monday-Sunday arXiv week is complete.
-    - cron: "30 15 * * 2"
+    # Off-hour attempts on three days, so a dropped GitHub schedule or a
+    # transient upstream failure doesn't leave the site stale for a week.
+    - cron: "23 15 * * 2,3,4"
 
 permissions:
   contents: write
@@ -33,24 +34,35 @@ jobs:
         with:
           ref: ${{ github.ref_name }}
 
+      - name: Check if refresh or deployment is due
+        id: due
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: python3 scripts/refresh_due.py
+
       - name: Set up Python
+        if: steps.due.outputs.refresh == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
 
       - name: Install dependencies
+        if: steps.due.outputs.refresh == 'true'
         run: python -m pip install -r requirements.txt
 
       - name: Run tests
+        if: steps.due.outputs.refresh == 'true'
         run: |
           python -m unittest discover -s tests -v
           node tests/test_app_routes.js
 
       - name: Build static site data
+        if: steps.due.outputs.refresh == 'true'
         run: python scripts/build_exponentials_site.py --refresh-feed oai
 
       - name: Commit refreshed data
+        if: steps.due.outputs.refresh == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -63,13 +75,16 @@ jobs:
           fi
 
       - name: Configure GitHub Pages
+        if: steps.due.outputs.deploy == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload static site
+        if: steps.due.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site/exponentials
 
       - name: Deploy to GitHub Pages
+        if: steps.due.outputs.deploy == 'true'
         id: deployment
         uses: actions/deploy-pages@v4
