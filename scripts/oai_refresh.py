@@ -127,12 +127,19 @@ def harvest(start, until, fetch, pause, warn=print):
         else:
             yield from batch
 
-    seen = set()
-    while start <= until:
-        end = min(start + dt.timedelta(days=6), until)
-        for record in complete_window(start, end):
+    def checked_window(first, last, seen):
+        for record in complete_window(first, last):
             if record.identifier in seen:
                 raise ValueError(f"OAI record moved across windows: {record.identifier}")
             seen.add(record.identifier)
             yield record
+
+    seen = set()
+    # Keep the still-changing last day in its own walk to limit how much
+    # same-day churn can affect pagination.
+    while start < until:
+        end = min(start + dt.timedelta(days=6), until - dt.timedelta(days=1))
+        yield from checked_window(start, end, seen)
         start = end + dt.timedelta(days=1)
+    if start == until:
+        yield from checked_window(start, until, seen)

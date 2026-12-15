@@ -548,7 +548,9 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
         raise ValueError("Wait at least one day after week end for arXiv announcement and metadata lag")
     refresh_weeks = week_range(first, last)
     staged = {week: {"all": 0} for week in refresh_weeks}
-    until = today - dt.timedelta(days=1)
+    # Sunday v1 submissions can first appear in a Monday-night US announcement,
+    # which is Tuesday in UTC. Harvest through today, but bin only complete weeks.
+    until = today
     total = 0
 
     def fetch(request):

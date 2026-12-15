@@ -58,6 +58,7 @@ class OaiTests(unittest.TestCase):
             page("discard-me", stamp="2026-11-30"),
             page("a", stamp="2026-11-30"),
             page("b", stamp="2026-12-01"),
+            page("c", stamp="2026-12-02"),
         ])
         seen_urls = []
         def fetch(req):
@@ -65,11 +66,12 @@ class OaiTests(unittest.TestCase):
             return next(pages)
 
         start = dt.date(2026, 11, 30)
-        until = dt.date(2026, 12, 1)
+        until = dt.date(2026, 12, 2)
         result = list(harvest(start, until, fetch, lambda: None, lambda _: None))
-        self.assertEqual([r.identifier for r in result], ["a", "b"])
+        self.assertEqual([r.identifier for r in result], ["a", "b", "c"])
         self.assertIn("from=2026-11-30&until=2026-11-30", seen_urls[2])
         self.assertIn("from=2026-12-01&until=2026-12-01", seen_urls[3])
+        self.assertIn("from=2026-12-02&until=2026-12-02", seen_urls[4])
 
     def test_repeated_invalid_day_still_fails(self):
         start = dt.date(2026, 11, 30)
@@ -97,6 +99,15 @@ class OaiTests(unittest.TestCase):
         ]):
             build.refresh_from_oai([old, self.start], counts, self.start, self.start, self.today, 3, 0, 0)
         self.assertEqual(counts, {"all": [20, 1], "math.IT": [7, 1], "math.AP": [0, 1]})
+
+    def test_harvest_includes_late_announcement_on_run_day(self):
+        monday = dt.date(2026, 12, 7)
+        tuesday = dt.date(2026, 12, 15)
+        with patch("oai_refresh.harvest", return_value=[
+            Record("late", monday + dt.timedelta(days=6), "math.AP"),
+        ]) as feed:
+            build.refresh_from_oai([monday], {"all": [0]}, monday, monday, tuesday, 3, 0, 0)
+        self.assertEqual(feed.call_args.args[:2], (monday, tuesday))
 
     def test_consistent_seed_after_late_failure(self):
         def fail_late():

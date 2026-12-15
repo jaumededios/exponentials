@@ -81,11 +81,11 @@ Refresh it locally with:
 ```
 
 The default updater uses arXiv's official OAI-PMH arXivRaw metadata feed.
-It enumerates the relevant record **update** dates through the preceding UTC day, then
+It enumerates the relevant record **update** dates through the run date in UTC, then
 bins by the UTC **first-version** submission date. It counts primary and
 cross-listed categories with the same aliases as the historical import.
-It leaves at least one day after the week ends for announcement lag and
-rechecks recent complete weeks. The migration leaves the previously published
+It leaves at least one day after the week ends for announcement lag, includes
+the run day separately for late announcements, and rechecks recent complete weeks. The migration leaves the previously published
 counts untouched: only weeks from the OAI cutover onward are refreshed.
 The Atom updater remains available explicitly as `--refresh-feed atom`.
 
