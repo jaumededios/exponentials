@@ -101,8 +101,12 @@ first page, rather than silently skipping duplicates. Persistent errors, invalid
 pagination and empty math weeks fail closed, leaving the previous site intact.
 A failed week is included the next time a refresh succeeds. New weeks, the
 three most recent weeks, and older weeks whose total would change by more than 10% are
-independently checked through daily Atom v1-date queries. The two enumerations
-must agree on at least 95% of the union of paper IDs; similar aggregate totals
+independently checked through daily Atom v1-date queries. Normally the two
+enumerations must agree on at least 95% of the union of paper IDs. If OAI
+lags and is a near-subset (at least half the size, with at least 95% of its IDs
+present in Atom), Atom is queried again with separate weekly category searches.
+Those two complete search walks must match on at least 99% of their ID union,
+and both must corroborate at least 95% of the OAI IDs. Similar aggregate totals
 alone are not enough. The validated union recovers late or missing papers
 without double-counting, preferring OAI categories for shared IDs. Evidence
 counts (including IDs found by only one interface) are recorded in the JSON.

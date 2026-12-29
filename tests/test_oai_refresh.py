@@ -210,3 +210,39 @@ class OaiTests(unittest.TestCase):
             build.refresh_from_oai([self.start, next_week], counts, self.start, next_week,
                                    today, 0, 0, 0)
         self.assertEqual(counts, {"all": [30, 30]})
+
+    def test_strict_fallback_recovers_late_oai_when_atom_walks_agree(self):
+        atom = {str(i): ["math.AP"] for i in range(100)}
+        oai = {str(i): ["math.AP"] for i in range(65)}
+        verified = {**atom, "100": ["math.IT"]}
+        combined, evidence = build.reconcile_week(self.start, oai, atom, lambda: verified)
+        self.assertEqual(len(combined), 101)
+        self.assertEqual(evidence["mode"], "validated_atom_fallback")
+        self.assertEqual(evidence["atom_partitioned_shared"], 100)
+
+    def test_atom_fallback_rejects_disagreeing_partition_or_small_oai_subset(self):
+        atom = {str(i): ["math.AP"] for i in range(100)}
+        for count, verifier in [
+            (65, lambda: {f"other{i}": ["math.AP"] for i in range(100)}),
+            (40, lambda: atom),
+        ]:
+            with self.subTest(count=count), self.assertRaises(build.IncompleteApiResponse):
+                build.reconcile_week(self.start, {str(i): ["math.AP"] for i in range(count)},
+                                     atom, verifier)
+
+    def test_partitioned_atom_merges_aliases_and_excludes_end(self):
+        def entry(identifier, published, category):
+            element = ET.Element(build.ATOM_NS + "entry")
+            ET.SubElement(element, build.ATOM_NS + "id").text = "https://arxiv.org/abs/" + identifier
+            ET.SubElement(element, build.ATOM_NS + "published").text = published
+            ET.SubElement(element, build.ATOM_NS + "category", {"term": category})
+            return element
+        outside = entry("next", "2026-11-30T00:00:00Z", "math.CO")
+        with patch.object(build, "fetch_query", side_effect=[
+            [entry("a", "2026-11-23T12:00:00Z", "math.AP"), outside],
+            [entry("a", "2026-11-23T12:00:00Z", "cs.IT"), entry("b", "2026-11-29T23:59:59Z", "math-ph")],
+        ]) as fetch, patch.object(build.time, "sleep"):
+            papers = build.audit_atom_week_partitioned(self.start, 0, 0, 0)
+        self.assertEqual(papers, {"a": ["math.AP", "math.IT"], "b": ["math.MP"]})
+        self.assertEqual(fetch.call_count, 2)
+        self.assertIn("submittedDate:[202611230000 TO 202611300000]", fetch.call_args.args[0])

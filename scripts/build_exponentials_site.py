@@ -569,28 +569,85 @@ def audit_atom_week(week, delay, retries, backoff):
     return papers
 
 
-def reconcile_week(week, oai, atom):
-    """Add independently observed IDs only after both enumerations agree closely.
+def audit_atom_week_partitioned(week, delay, retries, backoff):
+    """Second Atom walk using weekly windows and separate category searches.
 
-    Prefer OAI's canonical categories for shared IDs: Atom may omit redundant
-    category aliases. Preserve the union of validated IDs, not the larger count
-    blindly. Large disagreement is a failed audit, even at matching totals.
+    This exercises different filters/pagination on the same search index, not
+    a third independent data source. It is only needed when OAI is clearly late.
+    """
+    papers = {}
+    next_week = week + dt.timedelta(days=7)
+    end = dt.datetime.combine(next_week, dt.time(), tzinfo=dt.UTC)
+    date_filter = f"submittedDate:[{week:%Y%m%d}0000 TO {next_week:%Y%m%d}0000]"
+    for category_query in API_CATEGORY_QUERIES:
+        time.sleep(max(3.1, delay))
+        entries = fetch_query(f"{category_query} AND {date_filter}", max(3.1, delay),
+                              batch_size=1000, max_retries=retries,
+                              retry_backoff_seconds=backoff)
+        for entry in entries:
+            published = entry_published(entry)
+            if published == end:
+                continue
+            identifier = entry_id(entry)
+            categories = entry_categories(entry)
+            if (published is None or monday_start(published.date()) != week
+                    or not identifier or not categories):
+                raise IncompleteApiResponse(f"Invalid partitioned Atom record for {week}: {identifier}")
+            # One cross-listed paper can appear in both category queries.
+            papers[identifier] = sorted(set(papers.get(identifier, ())) | set(categories))
+    return papers
+
+
+def reconcile_week(week, oai, atom, verify_atom=None):
+    """Combine validated IDs, with a stricter fallback for delayed bulk metadata.
+
+    Usually the two interfaces must agree on at least 95% of the union.
+    If OAI is a substantial near-subset of Atom, independently walk the Atom
+    index again with different query boundaries to validate the larger set.
+    No fallback for unrelated sets or insufficient OAI corroboration.
     """
     common = oai.keys() & atom.keys()
     union = oai.keys() | atom.keys()
-    if not common or len(union - common) > MAX_RECONCILIATION_DIFFERENCE * len(union):
-        raise IncompleteApiResponse(
-            f"Independent ID audit disagrees for {week}: "
-            f"OAI={len(oai)}, Atom={len(atom)}, shared={len(common)}"
-        )
     evidence = {
         "oai": len(oai), "atom": len(atom), "shared": len(common),
         "oai_only": len(oai.keys() - atom.keys()),
         "atom_only": len(atom.keys() - oai.keys()),
-        "reconciled": len(union),
     }
+    if not common or len(union - common) > MAX_RECONCILIATION_DIFFERENCE * len(union):
+        # The Christmas holiday release, for example, was visible in the
+        # search index before OAI exposed the corresponding update records.
+        substantial_subset = (
+            len(atom) > len(oai)
+            and len(oai) >= 0.5 * len(atom)
+            and len(common) >= (1 - MAX_RECONCILIATION_DIFFERENCE) * len(oai)
+        )
+        if not substantial_subset or verify_atom is None:
+            raise IncompleteApiResponse(
+                f"Independent ID audit disagrees for {week}: "
+                f"OAI={len(oai)}, Atom={len(atom)}, shared={len(common)}"
+            )
+        second = verify_atom()
+        atom_common = atom.keys() & second.keys()
+        atom_union = atom.keys() | second.keys()
+        # Two different complete query walks must agree on at least 99% of
+        # their ID union, and both must contain nearly all OAI IDs.
+        if (len(atom_union - atom_common) > 0.01 * len(atom_union)
+                or len(oai.keys() & second.keys()) < (1 - MAX_RECONCILIATION_DIFFERENCE) * len(oai)):
+            raise IncompleteApiResponse(
+                f"Partitioned Atom fallback disagrees for {week}: "
+                f"daily={len(atom)}, partitioned={len(second)}, shared={len(atom_common)}"
+            )
+        evidence.update({"mode": "validated_atom_fallback", "atom_partitioned": len(second),
+                         "atom_partitioned_shared": len(atom_common)})
+        # Prefer the combined search category results for Atom-only IDs.
+        atom = {id: sorted(set(atom.get(id, ())) | set(second.get(id, ()))) for id in atom_union}
+    else:
+        evidence["mode"] = "oai_atom_agreement"
+    # OAI arXivRaw keeps canonical alias information for shared IDs.
+    combined = {**atom, **oai}
+    evidence["reconciled"] = len(combined)
     print(f"Reconciled {week}: {evidence}", flush=True)
-    return {**atom, **oai}, evidence
+    return combined, evidence
 
 
 def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff):
@@ -639,7 +696,10 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
         recent = week >= last - dt.timedelta(days=14)
         if not old or recent or abs(len(papers) - old) > PUBLISHED_COUNT_GUARD * old:
             atom = audit_atom_week(week, delay, retries, backoff)
-            papers, evidence = reconcile_week(week, papers, atom)
+            papers, evidence = reconcile_week(
+                week, papers, atom,
+                lambda: audit_atom_week_partitioned(week, delay, retries, backoff),
+            )
             audits[week.isoformat()] = {"previous": old, **evidence}
         if not papers:
             raise IncompleteApiResponse(f"No math papers for OAI week {week}; retaining published JSON")
