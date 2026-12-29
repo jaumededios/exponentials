@@ -20,8 +20,14 @@ def newest_refreshable_week(today):
 def decision(event, today, committed, fetch):
     if event != "schedule":
         return True, True
-    latest = dt.date.fromisoformat(json.loads(committed)["latest_complete_week"])
+    payload = json.loads(committed)
+    latest = dt.date.fromisoformat(payload["latest_complete_week"])
     if latest < newest_refreshable_week(today):
+        return True, True
+    # Always do one end-of-cycle Thursday recheck, even when Tuesday published:
+    # late/backfilled announcements can still change that week's counts.
+    through = payload.get("api_refresh", {}).get("oai_datestamps_through", "")
+    if today.weekday() == 3 and through < today.isoformat():
         return True, True
     try:
         deployed = fetch()

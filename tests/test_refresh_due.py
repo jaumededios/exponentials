@@ -23,6 +23,12 @@ class RefreshDueTests(unittest.TestCase):
     def test_fresh_commit_and_deployment_are_noop(self):
         self.assertEqual(decision("schedule", dt.date(2026, 12, 15), DATA, lambda: DATA), (False, False))
 
+    def test_thursday_reaudits_a_fresh_tuesday_commit(self):
+        data = b'{"latest_complete_week":"2026-12-07","api_refresh":{"oai_datestamps_through":"2026-12-15"}}'
+        self.assertEqual(decision("schedule", dt.date(2026, 12, 17), data, lambda: data), (True, True))
+        final = data.replace(b"2026-12-15", b"2026-12-17")
+        self.assertEqual(decision("schedule", dt.date(2026, 12, 17), final, lambda: final), (False, False))
+
     def test_transport_error_keeps_redeploy_path(self):
         def fail():
             raise TimeoutError()

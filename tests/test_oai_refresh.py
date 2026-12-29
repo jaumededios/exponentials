@@ -96,7 +96,7 @@ class OaiTests(unittest.TestCase):
         with patch("oai_refresh.harvest", return_value=[
             Record("a", self.start, "cs.IT math.IT math.AP"),
             Record("b", self.start + dt.timedelta(days=7), "math.AP"),
-        ]):
+        ]), patch.object(build, "audit_atom_week", return_value={"a": ["math.IT", "math.AP"]}):
             build.refresh_from_oai([old, self.start], counts, self.start, self.start, self.today, 3, 0, 0)
         self.assertEqual(counts, {"all": [20, 1], "math.IT": [7, 1], "math.AP": [0, 1]})
 
@@ -105,7 +105,7 @@ class OaiTests(unittest.TestCase):
         tuesday = dt.date(2026, 12, 15)
         with patch("oai_refresh.harvest", return_value=[
             Record("late", monday + dt.timedelta(days=6), "math.AP"),
-        ]) as feed:
+        ]) as feed, patch.object(build, "audit_atom_week", return_value={"late": ["math.AP"]}):
             build.refresh_from_oai([monday], {"all": [0]}, monday, monday, tuesday, 3, 0, 0)
         self.assertEqual(feed.call_args.args[:2], (monday, tuesday))
 
@@ -117,3 +117,96 @@ class OaiTests(unittest.TestCase):
         with patch("oai_refresh.harvest", return_value=fail_late()), self.assertRaises(ValueError):
             build.refresh_from_oai([self.start], counts, self.start, self.start, self.today, 3, 0, 0)
         self.assertEqual(counts, {"all": [20], "math.IT": [7]})
+
+    def test_confirmed_undercount_repaired_and_ids_deduplicated(self):
+        # 34 OAI and 35 Atom papers, of which 34 are shared. The seed of
+        # 20 was incomplete. A shared ID uses OAI categories; an Atom-only
+        # verified ID is counted exactly once.
+        ids = {str(i): ["math.AP"] for i in range(34)}
+        atom = {**ids, "late": ["math.IT"]}
+        atom["0"] = ["math.NA"]
+        records = [Record(key, self.start, "math.AP") for key in ids]
+        counts = {"all": [20], "math.AP": [19], "math.IT": [1]}
+        with patch("oai_refresh.harvest", return_value=records), patch.object(
+            build, "audit_atom_week", return_value=atom
+        ):
+            stats = build.refresh_from_oai([self.start], counts, self.start, self.start,
+                                           self.today, 0, 0, 0)
+        self.assertEqual(counts, {"all": [35], "math.AP": [34], "math.IT": [1]})
+        self.assertEqual(stats["independent_id_audits"][str(self.start)]["shared"], 34)
+        self.assertEqual(stats["independent_id_audits"][str(self.start)]["atom_only"], 1)
+
+    def test_equal_counts_but_different_ids_fail_closed(self):
+        records = [Record(str(i), self.start, "math.AP") for i in range(35)]
+        atom = {f"different-{i}": ["math.AP"] for i in range(35)}
+        counts = {"all": [20], "math.AP": [20]}
+        with patch("oai_refresh.harvest", return_value=records), patch.object(
+            build, "audit_atom_week", return_value=atom
+        ), self.assertRaisesRegex(build.IncompleteApiResponse, "audit disagrees"):
+            build.refresh_from_oai([self.start], counts, self.start, self.start,
+                                   self.today, 0, 0, 0)
+        self.assertEqual(counts, {"all": [20], "math.AP": [20]})
+
+    def test_large_decrease_is_not_accepted_even_if_feeds_agree(self):
+        counts = {"all": [30]}
+        with patch("oai_refresh.harvest", return_value=[Record("a", self.start, "math.AP")]), patch.object(
+            build, "audit_atom_week", return_value={"a": ["math.AP"]}
+        ), self.assertRaisesRegex(build.IncompleteApiResponse, "Unexpected decrease"):
+            build.refresh_from_oai([self.start], counts, self.start, self.start,
+                                   self.today, 0, 0, 0)
+        self.assertEqual(counts, {"all": [30]})
+
+    def test_latest_week_always_audited_and_failure_keeps_earlier_repair_atomic(self):
+        next_week = self.start + dt.timedelta(days=7)
+        today = next_week + dt.timedelta(days=8)
+        records = [Record(str(i), self.start, "math.AP") for i in range(30)]
+        records += [Record("latest", next_week, "math.AP")]
+        counts = {"all": [20, 1]}
+        with patch("oai_refresh.harvest", return_value=records), patch.object(
+            build, "audit_atom_week", side_effect=[{str(i): ["math.AP"] for i in range(30)}, {}]
+        ) as audit, self.assertRaisesRegex(build.IncompleteApiResponse, "audit disagrees"):
+            build.refresh_from_oai([self.start, next_week], counts, self.start, next_week,
+                                   today, 0, 0, 0)
+        self.assertEqual(audit.call_count, 2)
+        self.assertEqual(counts, {"all": [20, 1]})
+
+    def test_atom_audit_half_open_daily_windows_and_aliases(self):
+        def entry(identifier, published, category):
+            element = ET.Element(build.ATOM_NS + "entry")
+            ET.SubElement(element, build.ATOM_NS + "id").text = "https://arxiv.org/abs/" + identifier
+            ET.SubElement(element, build.ATOM_NS + "published").text = published
+            ET.SubElement(element, build.ATOM_NS + "category", {"term": category})
+            return element
+        midnight = entry("b", "2026-11-24T00:00:00Z", "cs.IT")
+        sunday = entry("c", "2026-11-29T23:59:59Z", "math.AP")
+        with patch.object(build, "fetch_query", side_effect=[
+            [entry("a", "2026-11-23T12:00:00Z", "math-ph"), midnight],
+            [midnight], [], [], [], [], [sunday],
+        ]) as fetch, patch.object(build.time, "sleep"):
+            papers = build.audit_atom_week(self.start, 0, 0, 0)
+        self.assertEqual(papers, {"a": ["math.MP"], "b": ["math.IT"], "c": ["math.AP"]})
+        self.assertEqual(fetch.call_count, 7)
+        self.assertIn("submittedDate:[202611290000 TO 202611300000]", fetch.call_args.args[0])
+
+    def test_small_total_difference_without_id_agreement_is_rejected(self):
+        oai = {str(i): ["math.AP"] for i in range(100)}
+        atom = {str(i): ["math.AP"] for i in range(98)}
+        atom.update({"other-1": ["math.AP"], "other-2": ["math.AP"], "other-3": ["math.AP"],
+                     "other-4": ["math.AP"]})
+        with self.assertRaises(build.IncompleteApiResponse):
+            build.reconcile_week(self.start, oai, atom)
+
+    def test_conflicting_week_across_independent_feeds_fails(self):
+        next_week = self.start + dt.timedelta(days=7)
+        today = next_week + dt.timedelta(days=8)
+        first = {f"a{i}": ["math.AP"] for i in range(30)}
+        second = {f"b{i}": ["math.AP"] for i in range(30)}
+        records = [Record(key, self.start, "math.AP") for key in first]
+        records.extend(Record(key, next_week, "math.AP") for key in second)
+        counts = {"all": [30, 30]}
+        with patch("oai_refresh.harvest", return_value=records), patch.object(
+            build, "audit_atom_week", side_effect=[first, {**second, "a1": ["math.AP"]}]
+        ), self.assertRaisesRegex(build.IncompleteApiResponse, "multiple weeks"):
+            build.refresh_from_oai([self.start, next_week], counts, self.start, next_week,
+                                   today, 0, 0, 0)
+        self.assertEqual(counts, {"all": [30, 30]})

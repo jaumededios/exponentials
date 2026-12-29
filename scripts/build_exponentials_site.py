@@ -535,6 +535,64 @@ def refresh_from_api(
     }
 
 
+# Require high *ID* agreement, not merely similar counts. Both endpoints
+# use arXiv metadata, but have different pagination and indexing paths.
+MAX_RECONCILIATION_DIFFERENCE = 0.05
+PUBLISHED_COUNT_GUARD = 0.10
+
+
+def audit_atom_week(week, delay, retries, backoff):
+    """Independently enumerate UTC v1 IDs in small, half-open daily windows."""
+    papers = {}
+    category_query = "(cat:math* OR " + " OR ".join(
+        f"cat:{category}" for category in CATEGORY_ALIASES
+    ) + ")"
+    for day_offset in range(7):
+        day = week + dt.timedelta(days=day_offset)
+        next_day = day + dt.timedelta(days=1)
+        query = (f"{category_query} AND submittedDate:"
+                 f"[{day:%Y%m%d}0000 TO {next_day:%Y%m%d}0000]")
+        # Same official category union, independently paginated by v1 date.
+        time.sleep(max(3.1, delay))
+        entries = fetch_query(query, max(3.1, delay), batch_size=1000,
+                              max_retries=retries, retry_backoff_seconds=backoff)
+        for entry in entries:
+            published = entry_published(entry)
+            if published == dt.datetime.combine(next_day, dt.time(), tzinfo=dt.UTC):
+                continue  # inclusive upper bound
+            identifier = entry_id(entry)
+            categories = entry_categories(entry)
+            if (published is None or published.date() != day
+                    or not identifier or not categories or identifier in papers):
+                raise IncompleteApiResponse(f"Invalid Atom audit record for {day}: {identifier}")
+            papers[identifier] = categories
+    return papers
+
+
+def reconcile_week(week, oai, atom):
+    """Add independently observed IDs only after both enumerations agree closely.
+
+    Prefer OAI's canonical categories for shared IDs: Atom may omit redundant
+    category aliases. Preserve the union of validated IDs, not the larger count
+    blindly. Large disagreement is a failed audit, even at matching totals.
+    """
+    common = oai.keys() & atom.keys()
+    union = oai.keys() | atom.keys()
+    if not common or len(union - common) > MAX_RECONCILIATION_DIFFERENCE * len(union):
+        raise IncompleteApiResponse(
+            f"Independent ID audit disagrees for {week}: "
+            f"OAI={len(oai)}, Atom={len(atom)}, shared={len(common)}"
+        )
+    evidence = {
+        "oai": len(oai), "atom": len(atom), "shared": len(common),
+        "oai_only": len(oai.keys() - atom.keys()),
+        "atom_only": len(atom.keys() - oai.keys()),
+        "reconciled": len(union),
+    }
+    print(f"Reconciled {week}: {evidence}", flush=True)
+    return {**atom, **oai}, evidence
+
+
 def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff):
     # Keep the module beside this script; tests also import this file by path.
     module_dir = str(Path(__file__).resolve().parent)
@@ -547,17 +605,18 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
     if (today - last).days < 8:
         raise ValueError("Wait at least one day after week end for arXiv announcement and metadata lag")
     refresh_weeks = week_range(first, last)
-    staged = {week: {"all": 0} for week in refresh_weeks}
+    wk_index = {week: index for index, week in enumerate(weeks)}
+    if any(week not in wk_index for week in refresh_weeks):
+        raise ValueError("OAI refresh range is outside the output weeks")
+    staged = {week: {} for week in refresh_weeks}
     # Sunday v1 submissions can first appear in a Monday-night US announcement,
     # which is Tuesday in UTC. Harvest through today, but bin only complete weeks.
     until = today
-    total = 0
 
     def fetch(request):
         return fetch_xml_root(request, retries, backoff)
 
     # Use update dates for selection, but UTC v1 dates for binning.
-    # Include subsequent datestamps to catch announcements after a week ends.
     for record in harvest(first, until, fetch, lambda: time.sleep(max(3.1, delay))):
         if record.published is None:
             continue
@@ -565,30 +624,54 @@ def refresh_from_oai(weeks, counts, first, last, today, delay, retries, backoff)
         categories = math_categories(record.categories)
         if bucket is None or not categories:
             continue
-        total += 1
-        bucket["all"] += 1
-        for cat in categories:
-            bucket[cat] = bucket.get(cat, 0) + 1
+        if record.identifier in bucket:
+            raise IncompleteApiResponse(f"Duplicate math ID: {record.identifier}")
+        bucket[record.identifier] = categories
 
-    week_index = {week: index for index, week in enumerate(weeks)}
-    for week, bucket in staged.items():
-        if not bucket["all"]:
+    audits = {}
+    aggregate = {}
+    reconciled_ids = set()
+    for week, papers in staged.items():
+        old = counts["all"][wk_index[week]]
+        # Audit the three recent weeks every time, including on Thursday, so
+        # previously recovered Atom-only papers are not silently lost on the
+        # next refresh. Also audit unfilled and materially changed older weeks.
+        recent = week >= last - dt.timedelta(days=14)
+        if not old or recent or abs(len(papers) - old) > PUBLISHED_COUNT_GUARD * old:
+            atom = audit_atom_week(week, delay, retries, backoff)
+            papers, evidence = reconcile_week(week, papers, atom)
+            audits[week.isoformat()] = {"previous": old, **evidence}
+        if not papers:
             raise IncompleteApiResponse(f"No math papers for OAI week {week}; retaining published JSON")
-        old = counts["all"][week_index[week]]
-        if old and abs(bucket["all"] - old) > 0.10 * old:
-            raise IncompleteApiResponse(f"Unexpected change in OAI math count for {week}: {old} to {bucket['all']}")
-        print(f"OAI week {week}: {bucket['all']:,} unique math papers", flush=True)
-    # Nothing is applied before all pages and weeks pass validation.
-    categories = counts.keys() | {category for bucket in staged.values() for category in bucket}
+        # A large fall in the published history may mean both indexes share an
+        # upstream outage. Do not silently erase previously counted papers.
+        if old and len(papers) < (1 - PUBLISHED_COUNT_GUARD) * old:
+            raise IncompleteApiResponse(
+                f"Unexpected decrease in math count for {week}: {old} to {len(papers)}"
+            )
+        # A conflicting v1 week between feeds must not count one paper twice.
+        if reconciled_ids.intersection(papers):
+            raise IncompleteApiResponse(f"Reconciled paper ID occurs in multiple weeks: {week}")
+        reconciled_ids.update(papers)
+        bucket = {"all": len(papers)}
+        for categories in papers.values():
+            for cat in categories:
+                bucket[cat] = bucket.get(cat, 0) + 1
+        aggregate[week] = bucket
+        print(f"Math week {week}: {bucket['all']:,} unique papers", flush=True)
+
+    # Nothing is applied before all pages, independent audits and weeks pass.
+    categories = counts.keys() | {category for bucket in aggregate.values() for category in bucket}
     for category in categories:
         values = counts.setdefault(category, empty_counts(weeks))
-        for week, bucket in staged.items():
-            values[week_index[week]] = bucket.get(category, 0)
+        for week, bucket in aggregate.items():
+            values[wk_index[week]] = bucket.get(category, 0)
     return {
         "refreshed_weeks": [week.isoformat() for week in refresh_weeks],
-        "api_unique_entries_fetched": total,
+        "api_unique_entries_fetched": sum(bucket["all"] for bucket in aggregate.values()),
         "feed": "OAI-PMH arXivRaw",
         "oai_datestamps_through": until.isoformat(),
+        "independent_id_audits": audits,
     }
 
 
@@ -1041,6 +1124,8 @@ def main() -> None:
             args.api_max_retries,
             args.api_retry_backoff_seconds,
         )
+        if "oai_history_start" in existing_stats and source_mode == "existing_site_json":
+            api_stats["oai_history_start"] = existing_stats["oai_history_start"]
     else:
         api_stats = {"refreshed_weeks": [], "api_unique_entries_fetched": 0}
         if "oai_history_start" in existing_stats and source_mode == "existing_site_json":

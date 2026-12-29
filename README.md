@@ -89,17 +89,26 @@ the run day separately for late announcements, and rechecks recent complete week
 counts untouched: only weeks from the OAI cutover onward are refreshed.
 The Atom updater remains available explicitly as `--refresh-feed atom`.
 
-GitHub Actions attempts the refresh on Tuesday, Wednesday, and Thursday.
-Extra runs skip upstream requests when the committed data is current, and
-retry publishing without rebuilding if the public JSON differs from the seed.
+GitHub Actions attempts the refresh on Tuesday (with an evening retry),
+Wednesday, and Thursday. Redundant runs skip upstream requests when the
+committed data is current, except for one Thursday reconciliation of late
+announcements. They retry publishing without rebuilding if the public JSON
+differs from the seed.
 Each OAI request waits for the preceding one; transient errors are retried
 with backoff, respecting Retry-After. The harvester uses bounded date windows.
 It discards an inconsistent page walk and retries smaller windows from their
 first page, rather than silently skipping duplicates. Persistent errors, invalid
 pagination and empty math weeks fail closed, leaving the previous site intact.
-A failed week is included the next time a refresh succeeds. Metadata dates can
-change after publication, so overlap counts from OAI and the legacy Atom feed
-need not be exactly identical.
+A failed week is included the next time a refresh succeeds. New weeks, the
+three most recent weeks, and older weeks whose total would change by more than 10% are
+independently checked through daily Atom v1-date queries. The two enumerations
+must agree on at least 95% of the union of paper IDs; similar aggregate totals
+alone are not enough. The validated union recovers late or missing papers
+without double-counting, preferring OAI categories for shared IDs. Evidence
+counts (including IDs found by only one interface) are recorded in the JSON.
+A decrease of more than 10% from published history still fails closed, even
+if the interfaces agree, because both can be affected by upstream lag.
+All updates are staged until every requested week passes validation.
 
 Run the regression tests with:
 

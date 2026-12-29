@@ -10,6 +10,8 @@ on:
     # Off-hour attempts on three days, so a dropped GitHub schedule or a
     # transient upstream failure doesn't leave the site stale for a week.
     - cron: "23 15 * * 2,3,4"
+    # A second Tuesday opportunity if GitHub delays or drops the first run.
+    - cron: "37 20 * * 2"
 
 permissions:
   contents: write
